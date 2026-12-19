@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -327,14 +328,78 @@ class QemuRuntimeSafetyTests(unittest.TestCase):
         guest_script = (SCRIPTS / "qemu-runtime-tests.sh").read_text(encoding="utf-8")
         host_script = (SCRIPTS / "test-qemu-runtime.py").read_text(encoding="utf-8")
         self.assertIn("test_shutdown_availability()", guest_script)
-        self.assertIn("test_guest_shutdown()", guest_script)
-        self.assertIn("test_guest_reboot()", guest_script)
-        self.assertIn("return 77", guest_script)
-        self.assertIn("dedicated poweroff QEMU boot", guest_script)
-        self.assertIn("dedicated reboot QEMU boot", guest_script)
+        self.assertIn("for applet in reboot halt poweroff; do", guest_script)
+        self.assertIn("run_guest_power_action(", host_script)
+        self.assertIn("POWER_ACTION_TIMEOUT_SECONDS = 30", host_script)
         self.assertIn('"shutdown_availability"', host_script)
         self.assertIn('"guest_shutdown"', host_script)
         self.assertIn('"guest_reboot"', host_script)
+
+    def test_guest_power_action_requires_qemu_exit_and_guest_marker(self):
+        rootfs = self.base / "power-root"
+        work_dir = self.base / "power-work"
+        logs_dir = self.base / "power-logs"
+        for directory in (rootfs, work_dir, logs_dir):
+            directory.mkdir()
+        kernel = self.base / "kernel.fixture"
+        kernel.write_bytes(b"fixture")
+
+        def fake_pack(_rootfs, output):
+            output.write_bytes(b"initramfs fixture")
+
+        def fake_qemu(command, **_kwargs):
+            serial_arg = command[command.index("-serial") + 1]
+            serial_path = Path(serial_arg.removeprefix("file:"))
+            if "guest_shutdown" in serial_path.name:
+                serial_path.write_text(
+                    "AERO_POWER_ACTION_BEGIN|shutdown\n", encoding="utf-8"
+                )
+            else:
+                serial_path.write_text(
+                    "AERO_POWER_ACTION_BEGIN|reboot\n"
+                    "AERO_POWER_ACTION_RETURNED|reboot|1\n",
+                    encoding="utf-8",
+                )
+            return SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(runtime, "pack_initramfs", side_effect=fake_pack),
+            mock.patch.object(runtime.subprocess, "run", side_effect=fake_qemu),
+        ):
+            shutdown = runtime.run_guest_power_action(
+                "guest_shutdown",
+                "shutdown",
+                "-P",
+                kernel,
+                rootfs,
+                work_dir,
+                logs_dir,
+                {},
+                "qemu-test",
+                "tcg,thread=multi",
+                "max",
+            )
+            reboot = runtime.run_guest_power_action(
+                "guest_reboot",
+                "reboot",
+                "-r",
+                kernel,
+                rootfs,
+                work_dir,
+                logs_dir,
+                {},
+                "qemu-test",
+                "tcg,thread=multi",
+                "max",
+            )
+
+        self.assertEqual(shutdown[0], "PASS")
+        self.assertEqual(reboot[0], "FAIL")
+        self.assertIn("command returned", reboot[1])
+        init_script = (rootfs / "qemu-runtime-power-action-init").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("/sbin/shutdown -r now", init_script)
 
     def test_qemu_gui_refuses_to_overwrite_an_existing_work_directory(self):
         work_dir = self.base / "existing-gui-work"

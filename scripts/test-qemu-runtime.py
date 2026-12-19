@@ -44,6 +44,7 @@ def _is_legacy_evidence_path(path: Path) -> bool:
 
 TEST_ROOT = _runtime_test_root()
 QEMU_TIMEOUT_SECONDS = 120
+POWER_ACTION_TIMEOUT_SECONDS = 30
 HOST_COMMAND_TIMEOUT_SECONDS = 60
 
 TESTS = [
@@ -672,6 +673,99 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def run_guest_power_action(
+    test_id: str,
+    action: str,
+    shutdown_option: str,
+    kernel_path: Path,
+    rootfs: Path,
+    work_dir: Path,
+    logs_dir: Path,
+    env: dict[str, str],
+    qemu: str,
+    accelerator: str,
+    cpu: str,
+) -> tuple[str, str]:
+    init_path = rootfs / "qemu-runtime-power-action-init"
+    init_script = f"""#!/bin/sh
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+mount -t devtmpfs devtmpfs /dev
+exec >/dev/console 2>&1
+echo "AERO_POWER_ACTION_BEGIN|{action}"
+/sbin/shutdown {shutdown_option} now
+status=$?
+echo "AERO_POWER_ACTION_RETURNED|{action}|$status"
+exit 1
+"""
+    init_path.write_text(init_script, encoding="utf-8")
+    os.chmod(init_path, 0o755)
+    initramfs_path = work_dir / f"initramfs-{test_id}.img"
+    pack_initramfs(rootfs, initramfs_path)
+
+    serial_path = logs_dir / f"{test_id}.serial.log"
+    host_log = logs_dir / f"{test_id}.host.log"
+    command = [
+        qemu,
+        "-machine", "q35",
+        "-accel", accelerator,
+        "-cpu", cpu,
+        "-smp", "2",
+        "-m", "512",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", f"file:{serial_path}",
+        "-no-reboot",
+        "-kernel", str(kernel_path),
+        "-initrd", str(initramfs_path),
+        "-append", "console=ttyS0,115200 earlyprintk=serial rdinit=/qemu-runtime-power-action-init loglevel=4",
+    ]
+    (logs_dir / f"{test_id}-command.txt").write_text(
+        " ".join(command) + "\n", encoding="utf-8"
+    )
+    timeout_detail = ""
+    try:
+        with host_log.open("w", encoding="utf-8") as stream:
+            completed = subprocess.run(
+                command,
+                env=env,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                timeout=POWER_ACTION_TIMEOUT_SECONDS,
+                check=False,
+            )
+        returncode = completed.returncode
+    except subprocess.TimeoutExpired:
+        returncode = 124
+        timeout_detail = (
+            f"QEMU did not exit within {POWER_ACTION_TIMEOUT_SECONDS}s"
+        )
+
+    serial_output = (
+        serial_path.read_text(encoding="utf-8", errors="replace")
+        if serial_path.exists()
+        else ""
+    )
+    marker = f"AERO_POWER_ACTION_BEGIN|{action}"
+    returned_marker = f"AERO_POWER_ACTION_RETURNED|{action}|"
+    if timeout_detail:
+        status, reason = "FAIL", timeout_detail
+    elif returncode != 0:
+        status, reason = "FAIL", f"QEMU exited with status {returncode}"
+    elif marker not in serial_output:
+        status, reason = "FAIL", "Guest power action marker was not observed"
+    elif returned_marker in serial_output:
+        status, reason = "FAIL", "Guest shutdown command returned instead of powering off"
+    else:
+        status, reason = "PASS", f"Guest executed shutdown action (-{shutdown_option[1:]})"
+
+    with serial_path.open("w", encoding="utf-8") as stream:
+        if serial_output and not serial_output.endswith("\n"):
+            stream.write("\n")
+        stream.write(f"TEST_RESULT|{test_id}|{status}|{reason}\n")
+    return status, reason
+
+
 def main() -> int:
     if len(sys.argv) > 2:
         print(f"Usage: {Path(sys.argv[0]).name} [kernel-artifact.tar.gz]", file=sys.stderr)
@@ -900,6 +994,31 @@ exit "$suite_status"
             results, qemu_complete = parse_serial(serial_path, logs_dir)
         if qemu_returncode != 0:
             suite_error = f"QEMU exited with status {qemu_returncode}; see {host_log}"
+
+        for test_id, action, shutdown_option in (
+            ("guest_shutdown", "shutdown", "-P"),
+            ("guest_reboot", "reboot", "-r"),
+        ):
+            try:
+                results[test_id] = run_guest_power_action(
+                    test_id,
+                    action,
+                    shutdown_option,
+                    kernel_path,
+                    rootfs,
+                    work_dir,
+                    logs_dir,
+                    env,
+                    qemu,
+                    accelerator,
+                    cpu,
+                )
+            except (OSError, SuiteError, subprocess.SubprocessError) as error:
+                reason = f"Could not run guest {action} test: {error}"
+                results[test_id] = ("FAIL", reason)
+                (logs_dir / f"{test_id}.serial.log").write_text(
+                    f"TEST_RESULT|{test_id}|FAIL|{reason}\n", encoding="utf-8"
+                )
 
     except (OSError, tarfile.TarError, SuiteError, subprocess.SubprocessError) as error:
         suite_error = str(error)

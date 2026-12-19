@@ -186,23 +186,13 @@ test_shutdown_availability() {
         echo "Shutdown unmount control is missing"
         return 1
     }
-    for applet in reboot halt poweroff shutdown; do
+    for applet in reboot halt poweroff; do
         busybox --list | grep -Fxq "$applet" || {
             echo "Required shutdown applet is missing: $applet"
             return 1
         }
     done
     echo "Shutdown wrapper, reboot control, and PID 1 shutdown hooks are available for availability testing"
-}
-
-test_guest_shutdown() {
-    SKIP_REASON="Guest shutdown execution requires a dedicated poweroff QEMU boot"
-    return 77
-}
-
-test_guest_reboot() {
-    SKIP_REASON="Guest reboot execution requires a dedicated reboot QEMU boot"
-    return 77
 }
 
 test_virtio_blk() {
@@ -570,8 +560,6 @@ if [ "${AERO_QEMU_RUNTIME_LIBRARY_ONLY:-0}" != 1 ]; then
     run_test cpu_smp test_cpu_smp
     run_test memory test_memory
     run_test shutdown_availability test_shutdown_availability
-    run_test guest_shutdown test_guest_shutdown
-    run_test guest_reboot test_guest_reboot
     run_test virtio_blk test_virtio_blk
     run_test storage_ext2 test_storage_ext2
     run_test network test_network
