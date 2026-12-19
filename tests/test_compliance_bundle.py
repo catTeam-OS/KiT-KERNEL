@@ -25,6 +25,10 @@ class ComplianceBundleTests(unittest.TestCase):
         self._write_project_file(
             "kernel/source/linux/COPYING", "submodule fixture"
         )
+        project_ignore = Path(__file__).resolve().parents[1] / ".gitignore"
+        self._write_project_file(
+            ".gitignore", project_ignore.read_text(encoding="utf-8")
+        )
         self._git("init", "--quiet")
         self._git("config", "user.name", "Compliance Test")
         self._git("config", "user.email", "compliance@example.invalid")
@@ -149,6 +153,36 @@ class ComplianceBundleTests(unittest.TestCase):
             )
 
         self.assertFalse(self.output.exists())
+
+    def test_ignored_python_bytecode_does_not_dirty_source_bundle_worktree(self):
+        bytecode = self.project / "scripts/__pycache__/build.cpython-312.pyc"
+        bytecode.parent.mkdir(parents=True)
+        bytecode.write_bytes(b"generated Python bytecode")
+
+        compliance.generate(
+            project_root=self.project,
+            output_dir=self.output,
+            profile="busybox",
+            busybox_source_archive=self.busybox_source_archive,
+            busybox_upstream_archive=self.upstream_archive,
+            busybox_version="1.37.0",
+            busybox_upstream_sha256=self.upstream_sha256,
+        )
+
+        source_bundle = next(
+            self.output.glob("corresponding-source/aero-source-*.tar")
+        )
+        with tarfile.open(source_bundle) as archive:
+            self.assertFalse(
+                any("__pycache__" in name or name.endswith(".pyc") for name in archive.getnames())
+            )
+        status = subprocess.run(
+            ["git", "-C", str(self.project), "status", "--porcelain", "--untracked-files=all"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status.stdout, "")
 
     def test_existing_nonempty_output_directory_is_refused(self):
         self.output.mkdir()

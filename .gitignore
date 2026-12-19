@@ -1,6 +1,10 @@
 # Generated build output
 /build/
 
+# Python bytecode and import caches
+__pycache__/
+*.py[cod]
+
 # Kernel build prerequisites and object data
 *.d
 *.o
