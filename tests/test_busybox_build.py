@@ -15,6 +15,10 @@ WORKFLOWS = (
 )
 
 
+def _busybox_source_dir(environment):
+    return environment.get("AERO_BUSYBOX_SOURCE_DIR")
+
+
 class BusyBoxBuildConfigTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -27,9 +31,9 @@ class BusyBoxBuildConfigTests(unittest.TestCase):
         self.fake_make = self.bin_dir / "make"
         self.fake_make.write_text(
             """#!/bin/sh
-printf '%s\\n' "$*" >> "$KIT_BUSYBOX_MAKE_LOG"
-if [ "$KIT_BUSYBOX_ENABLE_TLS" = 1 ]; then
-    sed -i 's/^# CONFIG_TLS is not set$/CONFIG_TLS=y/' "$KIT_BUSYBOX_SOURCE/.config"
+printf '%s\\n' "$*" >> "$AERO_BUSYBOX_MAKE_LOG"
+if [ "$AERO_BUSYBOX_ENABLE_TLS" = 1 ]; then
+    sed -i 's/^# CONFIG_TLS is not set$/CONFIG_TLS=y/' "$AERO_BUSYBOX_SOURCE/.config"
 fi
 """,
             encoding="utf-8",
@@ -39,9 +43,9 @@ fi
         self.environment.update(
             {
                 "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-                "KIT_BUSYBOX_MAKE_LOG": str(self.make_log),
-                "KIT_BUSYBOX_SOURCE": str(self.source),
-                "KIT_BUSYBOX_ENABLE_TLS": "0",
+                "AERO_BUSYBOX_MAKE_LOG": str(self.make_log),
+                "AERO_BUSYBOX_SOURCE": str(self.source),
+                "AERO_BUSYBOX_ENABLE_TLS": "0",
             }
         )
 
@@ -83,7 +87,7 @@ fi
             self.assertNotRegex(configured, rf"(?m)^{symbol}=(y|m)$")
 
     def test_config_rejects_tls_enabled_by_kconfig_sync(self):
-        self.environment["KIT_BUSYBOX_ENABLE_TLS"] = "1"
+        self.environment["AERO_BUSYBOX_ENABLE_TLS"] = "1"
 
         result = self.run_configure()
 
@@ -110,23 +114,69 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("configuration is not static", result.stderr)
 
+    def test_configure_rejects_missing_required_utility_before_copy(self):
+        environment = dict(self.environment)
+        environment["PATH"] = str(self.base / "empty-bin")
+        empty_bin = self.base / "empty-bin"
+        empty_bin.mkdir()
+        result = subprocess.run(
+            ["/bin/bash", str(CONFIGURE), str(self.source), str(CONFIG)],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required tool not found", result.stderr)
+
     def test_both_build_workflows_use_helper_and_check_static_elf(self):
         for workflow in WORKFLOWS:
             with self.subTest(workflow=workflow.name):
                 content = workflow.read_text(encoding="utf-8")
+                self.assertIn("AERO_BUSYBOX_VERSION: 1.37.0", content)
+                self.assertIn(
+                    "AERO_BUSYBOX_SHA256: "
+                    "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4",
+                    content,
+                )
+                self.assertIn("${AERO_BUSYBOX_VERSION}", content)
+                self.assertIn("${AERO_BUSYBOX_SHA256}", content)
+                self.assertNotRegex(content, r"(?m)^\s+BUSYBOX_VERSION:")
+                self.assertNotRegex(content, r"(?m)^\s+BUSYBOX_SHA256:")
                 self.assertIn("scripts/configure-busybox.sh", content)
                 self.assertNotIn("oldconfig </dev/null", content)
-                self.assertIn("KIT_BUSYBOX_SOURCE_DIR", content)
+                self.assertIn("AERO_BUSYBOX_SOURCE_DIR", content)
                 self.assertIn("test_busybox_build.py", content)
                 self.assertIn("readelf -l", content)
                 self.assertIn("grep -q 'INTERP'", content)
+                if workflow.name == "busybox-tls.yml":
+                    self.assertIn("aero-busybox-1.37.0-static", content)
+                    self.assertIn("aero-busybox-patched-source.tar.gz", content)
+                    self.assertIn("aero-busybox.sha256", content)
+                    self.assertNotIn(
+                        "$RUNNER_TEMP/busybox-patched-source.tar.gz", content
+                    )
+
+    def test_busybox_source_environment_uses_aero_name_only(self):
+        self.assertEqual(
+            _busybox_source_dir(
+                {"AERO_BUSYBOX_SOURCE_DIR": "/new/source"}
+            ),
+            "/new/source",
+        )
+        self.assertEqual(
+            _busybox_source_dir({"KIT_BUSYBOX_SOURCE_DIR": "/legacy/source"}),
+            None,
+        )
+        self.assertIsNone(_busybox_source_dir({}))
 
     @unittest.skipUnless(
-        os.environ.get("KIT_BUSYBOX_SOURCE_DIR"),
+        _busybox_source_dir(os.environ),
         "requires extracted BusyBox source and its Kconfig conf tool",
     )
     def test_actual_busybox_kconfig_sync_resolves_tls_policy_silently(self):
-        source = Path(os.environ["KIT_BUSYBOX_SOURCE_DIR"])
+        source = Path(_busybox_source_dir(os.environ))
         config_in = source / "networking/Config.in"
         kconfig_makefile = source / "scripts/kconfig/Makefile"
         conf = source / "scripts/kconfig/conf"

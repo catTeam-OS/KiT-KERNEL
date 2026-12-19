@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run KiT's downloaded kernel artifact through an isolated QEMU runtime suite."""
+"""Run an Aero Kernel artifact through an isolated QEMU runtime suite."""
 
 from __future__ import annotations
 
@@ -23,19 +23,36 @@ from artifact_packaging import (
 from validate_module_dependencies import is_module_path
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-ARTIFACT = Path.home() / "KiT-Testing/kernel/kit-kernel-x86_64.tar.gz"
-TEST_ROOT = Path(
-    os.environ.get(
-        "KIT_QEMU_RUNTIME_ROOT",
-        str(Path.home() / "KiT-Testing/kernel/qemu-runtime-suite"),
-    )
-).expanduser().resolve()
+AERO_TESTING_ROOT = Path.home() / "Aero-Testing/kernel"
+AERO_ARTIFACT = AERO_TESTING_ROOT / "aero-kernel-x86_64.tar.gz"
+
+
+def _runtime_test_root() -> Path:
+    default_root = Path.home() / "Aero-Testing/kernel/qemu-runtime-suite"
+    return Path(
+        os.environ.get(
+            "AERO_QEMU_RUNTIME_ROOT",
+            str(default_root),
+        )
+    ).expanduser().resolve()
+
+
+def _is_legacy_evidence_path(path: Path) -> bool:
+    legacy_root = (Path.home() / "KiT-Testing").resolve()
+    return path == legacy_root or legacy_root in path.parents
+
+
+TEST_ROOT = _runtime_test_root()
 QEMU_TIMEOUT_SECONDS = 120
 HOST_COMMAND_TIMEOUT_SECONDS = 60
 
 TESTS = [
+    ("system_identity", "AeroOS identity, hostname, and runtime commands"),
     ("cpu_smp", "CPU detection and SMP"),
     ("memory", "RAM detection and memory management"),
+    ("shutdown_availability", "Shutdown and reboot control availability"),
+    ("guest_shutdown", "Actual guest shutdown execution"),
+    ("guest_reboot", "Actual guest reboot execution"),
     ("virtio_blk", "VirtIO block detection and module load/unload"),
     ("storage_ext2", "Disposable storage format/mount/write/read"),
     ("network", "VirtIO network initialization and connectivity"),
@@ -113,6 +130,46 @@ def member_data(archive: tarfile.TarFile, name: str, manifest: dict[str, str]) -
     return data
 
 
+def resolve_metadata_member(
+    manifest: dict[str, str], aero_path: str, description: str
+) -> str:
+    normalized = normalize_archive_path(aero_path)
+    if normalized in manifest:
+        return f"./{normalized}"
+    raise SuiteError(f"Artifact is missing {description} metadata: {normalized}")
+
+
+def resolve_boot_member(
+    manifest: dict[str, str],
+    build_info: str,
+    metadata_key: str,
+    aero_path: str,
+    description: str,
+) -> str:
+    expected_path = normalize_archive_path(aero_path)
+    recorded_values = re.findall(
+        rf"^{re.escape(metadata_key)}=(.*)$", build_info, re.MULTILINE
+    )
+    if len(recorded_values) > 1:
+        raise SuiteError(f"Artifact has duplicate {metadata_key} metadata")
+    if recorded_values:
+        try:
+            recorded_path = normalize_archive_path(recorded_values[0])
+        except ValueError as error:
+            raise SuiteError(f"Artifact has unsafe {metadata_key} metadata") from error
+        if recorded_path != expected_path:
+            raise SuiteError(f"Artifact has unsupported {metadata_key}: {recorded_path}")
+        if recorded_path not in manifest:
+            raise SuiteError(
+                f"Artifact is missing its declared {description} member: {recorded_path}"
+            )
+        return f"./{recorded_path}"
+
+    if expected_path in manifest:
+        return f"./{expected_path}"
+    raise SuiteError(f"Artifact is missing {description} member: {expected_path}")
+
+
 def parse_manifest(data: bytes) -> dict[str, str]:
     try:
         return parse_checksum_manifest(data)
@@ -122,11 +179,9 @@ def parse_manifest(data: bytes) -> dict[str, str]:
 
 def validate_artifact_archive(
     archive: tarfile.TarFile,
-) -> tuple[dict[str, str], list[str]]:
+) -> dict[str, str]:
     try:
-        members, legacy_links = validate_tar_members(
-            archive, allow_legacy_build_symlink=True
-        )
+        members = validate_tar_members(archive)
     except ValueError as error:
         raise SuiteError(f"Unsafe artifact archive: {error}") from error
     manifest_member = members.get("SHA256SUMS")
@@ -157,7 +212,7 @@ def validate_artifact_archive(
                 digest.update(chunk)
         if digest.hexdigest() != manifest[path]:
             raise SuiteError(f"SHA-256 mismatch for artifact member {path}")
-    return manifest, legacy_links
+    return manifest
 
 
 def _safe_cpio_path(value: str, *, allow_root: bool = False) -> str:
@@ -476,7 +531,14 @@ def pack_initramfs(rootfs: Path, output: Path) -> None:
     if listing.returncode:
         raise SuiteError(f"Could not enumerate test initramfs: {listing.stderr.decode(errors='replace')}")
     cpio = subprocess.run(
-        ["cpio", "--null", "--create", "--format=newc", "--reproducible"],
+        [
+            "cpio",
+            "--null",
+            "--create",
+            "--format=newc",
+            "--reproducible",
+            "--owner=0:0",
+        ],
         cwd=rootfs,
         input=listing.stdout,
         stdout=subprocess.PIPE,
@@ -555,7 +617,7 @@ def write_summary(
     artifact_path: Path,
     artifact_sha256: str,
     release: str,
-    legacy_links: list[str],
+    artifact_members: tuple[str, str] | None = None,
 ) -> bool:
     final_results: list[tuple[str, str, str]] = []
     for test_id, description in TESTS:
@@ -568,12 +630,21 @@ def write_summary(
         reason = suite_error or f"Guest completion marker/clean QEMU exit missing (QEMU status: {qemu_returncode})"
         final_results.append(("QEMU guest suite completion", "FAIL", reason))
 
-    overall_pass = all(status in ("PASS", "SKIPPED") for _, status, _ in final_results)
+    if any(status == "FAIL" for _, status, _ in final_results):
+        overall_status = "FAIL"
+    elif any(status == "SKIPPED" for _, status, _ in final_results):
+        overall_status = "INCOMPLETE"
+    else:
+        overall_status = "PASS"
     lines = [
-        f"Overall: {'PASS' if overall_pass else 'FAIL'}",
+        "# AeroOS QEMU Runtime Summary",
+        "",
+        f"Overall: {overall_status}",
         f"Kernel release: {release or 'unknown'}",
         f"Artifact: {artifact_path}",
         f"Artifact SHA-256: {artifact_sha256}",
+        f"Kernel image member: {artifact_members[0] if artifact_members else 'unknown'}",
+        f"Initramfs member: {artifact_members[1] if artifact_members else 'unknown'}",
         "",
         "| Test | Result | Details |",
         "|---|---|---|",
@@ -583,16 +654,8 @@ def write_summary(
         lines.append(f"| {description} | {status} | {safe_reason} |")
     if suite_error:
         lines.extend(["", f"Suite setup/runtime error: {suite_error}"])
-    if legacy_links:
-        lines.extend(
-            [
-                "",
-                "Artifact portability warning: ignored unused legacy build symlink(s): "
-                + ", ".join(legacy_links),
-            ]
-        )
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return overall_pass
+    return overall_status == "PASS"
 
 
 def create_run_directory(test_root: Path) -> Path:
@@ -613,7 +676,17 @@ def main() -> int:
     if len(sys.argv) > 2:
         print(f"Usage: {Path(sys.argv[0]).name} [kernel-artifact.tar.gz]", file=sys.stderr)
         return 2
-    artifact = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) == 2 else ARTIFACT.resolve()
+    if _is_legacy_evidence_path(TEST_ROOT):
+        print(
+            f"ERROR: refusing to write Aero QEMU evidence inside the legacy KiT-Testing tree: {TEST_ROOT}",
+            file=sys.stderr,
+        )
+        return 1
+    artifact = (
+        Path(sys.argv[1]).expanduser().resolve()
+        if len(sys.argv) == 2
+        else AERO_ARTIFACT.resolve()
+    )
     if not artifact.is_file():
         print(f"ERROR: artifact not found: {artifact}", file=sys.stderr)
         return 1
@@ -646,7 +719,7 @@ def main() -> int:
     suite_error: str | None = None
     artifact_sha256 = sha256_file(artifact)
     release = ""
-    legacy_links: list[str] = []
+    artifact_members: tuple[str, str] | None = None
 
     try:
         for tool in ("qemu-system-x86_64", "qemu-img", "cpio", "gzip", "find"):
@@ -654,40 +727,62 @@ def main() -> int:
                 raise SuiteError(f"Required host tool is unavailable: {tool}")
 
         with tarfile.open(artifact, mode="r:gz") as archive:
-            manifest, legacy_links = validate_artifact_archive(archive)
+            manifest = validate_artifact_archive(archive)
 
-            info = member_data(archive, "./build-info.txt", manifest).decode("utf-8")
-            release_data = member_data(archive, "./boot/kernel-release.txt", manifest).decode("ascii").strip()
+            info_member = resolve_metadata_member(
+                manifest,
+                "aero-build-info.txt",
+                "build information",
+            )
+            release_member = resolve_metadata_member(
+                manifest,
+                "boot/aero-kernel-release.txt",
+                "kernel release",
+            )
+            info = member_data(archive, info_member, manifest).decode("utf-8")
+            release_data = member_data(archive, release_member, manifest).decode("ascii").strip()
             release_match = re.search(r"^kernel_release=(.+)$", info, re.MULTILINE)
             if not release_match or release_match.group(1) != release_data:
                 raise SuiteError("Artifact kernel release metadata is inconsistent")
             if not re.fullmatch(r"[A-Za-z0-9._+-]+", release_data):
                 raise SuiteError(f"Unexpected kernel release string: {release_data!r}")
+            if not release_data.endswith(("-Aero", "-Aero+")):
+                raise SuiteError(f"Kernel release does not have the Aero suffix: {release_data}")
             release = release_data
-            unexpected_legacy_links = [
-                link for link in legacy_links if link != f"modules/{release}/build"
-            ]
-            if unexpected_legacy_links:
-                raise SuiteError(
-                    "Unexpected legacy build symlink(s): "
-                    + ", ".join(unexpected_legacy_links)
-                )
+            kernel_member = resolve_boot_member(
+                manifest,
+                info,
+                "kernel_image_member",
+                f"boot/aero-vmlinuz-{release}",
+                "kernel image",
+            )
+            initramfs_member = resolve_boot_member(
+                manifest,
+                info,
+                "initramfs_member",
+                "boot/initramfs-aero.img",
+                "initramfs",
+            )
+            artifact_members = (kernel_member, initramfs_member)
 
             input_dir = work_dir / "artifact"
             input_dir.mkdir(parents=True, exist_ok=True)
-            kernel_path = input_dir / f"vmlinuz-{release}"
-            initramfs_path = input_dir / "initramfs-KiT.img"
-            verify_to_file(archive, f"./boot/vmlinuz-{release}", kernel_path, manifest)
-            verify_to_file(archive, "./boot/initramfs-KiT.img", initramfs_path, manifest)
+            kernel_path = input_dir / f"aero-vmlinuz-{release}"
+            initramfs_path = input_dir / "initramfs-aero.img"
+            verify_to_file(archive, kernel_member, kernel_path, manifest)
+            verify_to_file(archive, initramfs_member, initramfs_path, manifest)
             config = member_data(archive, "./boot/.config", manifest).decode("utf-8", errors="replace")
             if "CONFIG_VIRTIO_BLK=m" not in config:
                 raise SuiteError("Artifact does not configure VirtIO block as a loadable module")
 
             modules_dep = member_data(archive, f"./modules/{release}/modules.dep", manifest)
-            rootfs = work_dir / "initramfs-root"
+            rootfs = work_dir / "aero-initramfs-root"
             unpack_initramfs(initramfs_path, rootfs)
             module_count = stage_modules(
                 archive, release, modules_dep, manifest, rootfs
+            )
+            (rootfs / "aero-runtime-expected-release").write_text(
+                f"{release}\n", encoding="ascii"
             )
 
         filesystem_disks = [
@@ -725,7 +820,7 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 mount -t devtmpfs devtmpfs /dev
 exec >/dev/console 2>&1
-echo "KiT QEMU runtime suite booting"
+echo "Aero Kernel QEMU runtime suite booting"
 mount -t proc proc /proc || echo "ERROR: could not mount proc"
 mount -t sysfs sysfs /sys || echo "ERROR: could not mount sysfs"
 mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp || echo "ERROR: could not mount tmpfs"
@@ -740,7 +835,7 @@ exit "$suite_status"
         init_path = rootfs / "qemu-runtime-init"
         init_path.write_text(init_script, encoding="utf-8")
         os.chmod(init_path, 0o755)
-        initrd_path = work_dir / "initramfs-qemu-runtime.img"
+        initrd_path = work_dir / "initramfs-aero-qemu-runtime.img"
         pack_initramfs(rootfs, initrd_path)
 
         disk0 = disks_dir / "storage.raw"
@@ -819,7 +914,7 @@ exit "$suite_status"
         artifact,
         artifact_sha256,
         release,
-        legacy_links,
+        artifact_members,
     )
     print(summary_path.read_text(encoding="utf-8"))
     print(f"Logs: {logs_dir}")

@@ -7,20 +7,41 @@ if [[ $# -ne 4 ]]; then
 fi
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KERNEL="$(realpath "$1")"
-INITRAMFS="$(realpath "$2")"
+KERNEL_INPUT="$1"
+INITRAMFS_INPUT="$2"
 EXPECTED_RELEASE="$3"
-WORK_DIR="$(realpath -m "$4")"
-ESP="$WORK_DIR/kit-uefi-gui.img"
-EFI_DIR="$WORK_DIR/EFI/BOOT"
-EFI="$EFI_DIR/BOOTX64.EFI"
-GRUB_CFG="$PROJECT_DIR/kit-usb-grub.cfg"
-LOG="$WORK_DIR/gui-serial.log"
+WORK_DIR_INPUT="$4"
+GRUB_CFG="$PROJECT_DIR/aero-usb-grub.cfg"
 OVMF_CODE=""
 OVMF_VARS=""
 QEMU_PID=""
 
-for tool in grub-mkstandalone mcopy mmd mkfs.vfat qemu-system-x86_64 xdotool timeout; do
+if ! command -v realpath >/dev/null 2>&1; then
+    echo "ERROR: required tool not found: realpath" >&2
+    exit 1
+fi
+
+case "$EXPECTED_RELEASE" in
+    *-Aero|*-Aero+) ;;
+    *)
+        echo "ERROR: expected kernel release does not have the Aero suffix: $EXPECTED_RELEASE" >&2
+        exit 1
+        ;;
+esac
+WORK_DIR="$(realpath -m "$WORK_DIR_INPUT")"
+if [[ -e "$WORK_DIR" || -L "$WORK_DIR" ]]; then
+    echo "ERROR: refusing to reuse existing QEMU work directory: $WORK_DIR" >&2
+    exit 1
+fi
+if [[ ! -r "$KERNEL_INPUT" ]]; then
+    echo "ERROR: kernel image is not readable: $KERNEL_INPUT" >&2
+    exit 1
+fi
+if [[ ! -r "$INITRAMFS_INPUT" ]]; then
+    echo "ERROR: initramfs is not readable: $INITRAMFS_INPUT" >&2
+    exit 1
+fi
+for tool in grub-mkstandalone mcopy mmd mkfs.vfat qemu-system-x86_64 xdotool timeout realpath truncate mkdir cp chmod sed grep seq sleep dirname head kill wait; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: required tool not found: $tool" >&2
         exit 1
@@ -31,9 +52,6 @@ if [[ ! -n "${DISPLAY:-}" ]]; then
     echo "ERROR: DISPLAY is not set; run this test in a graphical session or under xvfb-run" >&2
     exit 1
 fi
-
-mkdir -p "$EFI_DIR" "$WORK_DIR/KiT"
-cp "$GRUB_CFG" "$WORK_DIR/grub.cfg"
 
 for candidate in \
     /usr/share/OVMF/OVMF_CODE_4M.fd \
@@ -60,9 +78,21 @@ if [[ -z "$OVMF_CODE" || -z "$OVMF_VARS" ]]; then
     exit 1
 fi
 
+KERNEL="$(realpath "$KERNEL_INPUT")"
+INITRAMFS="$(realpath "$INITRAMFS_INPUT")"
+ESP="$WORK_DIR/aero-uefi-gui.img"
+EFI_DIR="$WORK_DIR/EFI/BOOT"
+EFI="$EFI_DIR/BOOTX64.EFI"
+LOG="$WORK_DIR/gui-serial.log"
+
+mkdir -p "$(dirname "$WORK_DIR")"
+mkdir "$WORK_DIR"
+mkdir -p "$EFI_DIR" "$WORK_DIR/AeroOS"
+cp "$GRUB_CFG" "$WORK_DIR/grub.cfg"
+
 truncate -s 128M "$ESP"
 mkfs.vfat -F 32 "$ESP" >/dev/null
-mmd -i "$ESP" ::/EFI ::/EFI/BOOT ::/KiT
+mmd -i "$ESP" ::/EFI ::/EFI/BOOT ::/AeroOS
 
 grub-mkstandalone \
     --format=x86_64-efi \
@@ -70,11 +100,11 @@ grub-mkstandalone \
     --modules="part_gpt part_msdos fat normal linux search search_fs_file serial terminal" \
     "boot/grub/grub.cfg=$GRUB_CFG"
 
-cp "$KERNEL" "$WORK_DIR/KiT/vmlinuz-KiT"
-cp "$INITRAMFS" "$WORK_DIR/KiT/initramfs-KiT.img"
+cp "$KERNEL" "$WORK_DIR/AeroOS/vmlinuz-Aero"
+cp "$INITRAMFS" "$WORK_DIR/AeroOS/initramfs-aero.img"
 mcopy -i "$ESP" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i "$ESP" "$WORK_DIR/KiT/vmlinuz-KiT" ::/KiT/vmlinuz-KiT
-mcopy -i "$ESP" "$WORK_DIR/KiT/initramfs-KiT.img" ::/KiT/initramfs-KiT.img
+mcopy -i "$ESP" "$WORK_DIR/AeroOS/vmlinuz-Aero" ::/AeroOS/vmlinuz-Aero
+mcopy -i "$ESP" "$WORK_DIR/AeroOS/initramfs-aero.img" ::/AeroOS/initramfs-aero.img
 cp "$OVMF_VARS" "$WORK_DIR/OVMF_VARS.fd"
 chmod u+w "$WORK_DIR/OVMF_VARS.fd"
 : > "$LOG"
@@ -92,7 +122,7 @@ timeout --signal=TERM --kill-after=5s 120s qemu-system-x86_64 \
     -cpu max \
     -m 1024 \
     -smp 2 \
-    -name "KiT interactive console test" \
+    -name "AeroOS interactive console test" \
     -display gtk,full-screen=on \
     -monitor none \
     -serial "file:$LOG" \
@@ -113,7 +143,7 @@ for _ in $(seq 1 60); do
             exit 1
         }
     fi
-    WINDOW="$(xdotool search --onlyvisible --name 'KiT interactive console test' 2>/dev/null | head -n 1 || true)"
+    WINDOW="$(xdotool search --onlyvisible --name 'AeroOS interactive console test' 2>/dev/null | head -n 1 || true)"
     if [[ -n "$WINDOW" ]]; then
         break
     fi
@@ -165,10 +195,10 @@ sleep 5
 xdotool windowfocus --sync "$WINDOW"
 for _ in $(seq 1 10); do
     xdotool type --clearmodifiers --delay 20 \
-        'echo KIT_GUI_SHELL_INPUT_OK > /dev/ttyS0'
+        'echo AERO_GUI_SHELL_INPUT_OK > /dev/ttyS0'
     xdotool key Return
     for _ in $(seq 1 3); do
-        if grep -Fq "KIT_GUI_SHELL_INPUT_OK" "$LOG"; then
+        if grep -Fq "AERO_GUI_SHELL_INPUT_OK" "$LOG"; then
             echo "Fullscreen OVMF/GRUB/tty0 shell keyboard test passed."
             echo "EFI executable: $EFI"
             echo "ESP image: $ESP"

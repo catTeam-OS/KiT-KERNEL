@@ -11,7 +11,7 @@ case "$1" in
         exec /bin/poweroff
         ;;
     *)
-        echo "Usage: shutdown {-r|-h|-P} now"
+        echo "AeroOS shutdown: usage: shutdown {-r|-h|-P} now" >&2
         exit 1
         ;;
 esac

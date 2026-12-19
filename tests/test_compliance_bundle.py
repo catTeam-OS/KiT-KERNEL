@@ -20,7 +20,7 @@ class ComplianceBundleTests(unittest.TestCase):
         self.project = self.base / "project"
         self.project.mkdir()
         self._write_project_file("LICENSE", "GPL-2.0 test license\n")
-        self._write_project_file("README.md", "KiT test source\n")
+        self._write_project_file("README.md", "Aero test source\n")
         self._write_project_file("scripts/build.sh", "echo test\n")
         self._write_project_file(
             "kernel/source/linux/COPYING", "submodule fixture"
@@ -79,10 +79,14 @@ class ComplianceBundleTests(unittest.TestCase):
             busybox_upstream_sha256=self.upstream_sha256,
         )
 
-        kit_source = next(
-            self.output.glob("corresponding-source/kit-source-*.tar")
+        aero_source = next(
+            self.output.glob("corresponding-source/aero-source-*.tar")
         )
-        with tarfile.open(kit_source) as archive:
+        self.assertEqual(
+            list(self.output.glob("corresponding-source/kit-source-*.tar")),
+            [],
+        )
+        with tarfile.open(aero_source) as archive:
             names = set(archive.getnames())
         self.assertIn("README.md", names)
         self.assertIn("scripts/build.sh", names)
@@ -93,6 +97,7 @@ class ComplianceBundleTests(unittest.TestCase):
         self.assertFalse(any(name.startswith("kernel/source/linux/") for name in names))
 
         by_name = {item["component"]: item for item in components}
+        self.assertIn("Aero Kernel-authored repository files", by_name)
         self.assertEqual(by_name["Mbed TLS static test binary"]["distribution_status"], "BLOCKED")
         self.assertEqual(by_name["CA trust bundle"]["distribution_status"], "BLOCKED")
         self.assertEqual(by_name["BusyBox"]["version"], "1.37.0")
@@ -101,10 +106,16 @@ class ComplianceBundleTests(unittest.TestCase):
             f"upstream archive SHA-256 {self.upstream_sha256}",
         )
         self.assertIn("MIT", by_name["musl libc linked into blocked HTTPS test"]["license"])
-        self.assertTrue((self.output / "licenses/KiT-GPL-2.0.txt").is_file())
+        self.assertTrue((self.output / "licenses/aeroos-gpl-2.0.txt").is_file())
         self.assertTrue((self.output / "licenses/busybox/BusyBox-LICENSE").is_file())
         self.assertTrue((self.output / "EXCLUDED-FROM-SOURCE.txt").is_file())
         self.assertTrue((self.output / "SOURCE-DELIVERY.txt").is_file())
+        delivery_notes = (self.output / "SOURCE-DELIVERY.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Aero Kernel commit:", delivery_notes)
+        self.assertIn("corresponding-source/aero-source-", delivery_notes)
+        self.assertFalse((self.output / "licenses/KiT-GPL-2.0.txt").exists())
 
         with (self.output / "third-party-license-inventory.csv").open(
             newline="", encoding="utf-8"
@@ -121,6 +132,261 @@ class ComplianceBundleTests(unittest.TestCase):
                 "distribution_status"
             ],
             "BLOCKED",
+        )
+
+    def test_dirty_worktree_is_rejected_for_source_bundles(self):
+        self._write_project_file("uncommitted.txt", "new local migration change\n")
+
+        with self.assertRaisesRegex(ValueError, "dirty worktree"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=self.output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertFalse(self.output.exists())
+
+    def test_existing_nonempty_output_directory_is_refused(self):
+        self.output.mkdir()
+        sentinel = self.output / "preserve.txt"
+        sentinel.write_text("existing evidence\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(FileExistsError, "nonempty output directory"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=self.output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing evidence\n")
+
+    def test_repository_internal_output_destination_is_refused(self):
+        nested_output = self.project / "compliance-output"
+
+        with self.assertRaisesRegex(ValueError, "inside the repository worktree"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=nested_output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertFalse(nested_output.exists())
+
+    def test_repository_symlink_output_destination_is_refused(self):
+        internal_target = self.project / "compliance-target"
+        internal_target.mkdir()
+        linked_output = self.project / "compliance-link"
+        linked_output.symlink_to(internal_target, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "inside the repository worktree"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=linked_output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertTrue(internal_target.is_dir())
+        self.assertFalse(any(internal_target.iterdir()))
+
+    def test_internal_symlink_resolving_outside_is_still_rejected(self):
+        external_target = self.base / "external-target"
+        linked_output = self.project / "internal-symlink-outside"
+        linked_output.symlink_to(external_target, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "inside the repository worktree"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=linked_output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertFalse(external_target.exists())
+
+    def test_external_symlink_resolving_inside_repository_is_rejected(self):
+        linked_output = self.base / "external-link-to-internal"
+        linked_output.symlink_to(
+            self.project / "compliance-target", target_is_directory=True
+        )
+
+        with self.assertRaisesRegex(ValueError, "inside the repository worktree"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=linked_output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertFalse((self.project / "compliance-target").exists())
+
+    def test_external_symlink_output_destination_is_allowed(self):
+        external_target = self.base / "external-compliance"
+        linked_parent = self.base / "external-compliance-parent"
+        linked_parent.symlink_to(external_target, target_is_directory=True)
+        linked_output = linked_parent / "compliance"
+
+        compliance.generate(
+            project_root=self.project,
+            output_dir=linked_output,
+            profile="busybox",
+            busybox_source_archive=self.busybox_source_archive,
+            busybox_upstream_archive=self.upstream_archive,
+            busybox_version="1.37.0",
+            busybox_upstream_sha256=self.upstream_sha256,
+        )
+
+        self.assertTrue(
+            (external_target / "compliance" / "third-party-license-inventory.json").is_file()
+        )
+
+    def test_existing_output_file_is_refused(self):
+        self.output.write_text("existing file\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(FileExistsError, "existing output file"):
+            compliance.generate(
+                project_root=self.project,
+                output_dir=self.output,
+                profile="busybox",
+                busybox_source_archive=self.busybox_source_archive,
+                busybox_upstream_archive=self.upstream_archive,
+                busybox_version="1.37.0",
+                busybox_upstream_sha256=self.upstream_sha256,
+            )
+
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "existing file\n")
+
+    def test_metadata_copy_failure_leaves_no_partial_output(self):
+        with patch.object(compliance, "write_inventory", side_effect=RuntimeError("metadata failure")):
+            with self.assertRaisesRegex(RuntimeError, "metadata failure"):
+                compliance.generate(
+                    project_root=self.project,
+                    output_dir=self.output,
+                    profile="busybox",
+                    busybox_source_archive=self.busybox_source_archive,
+                    busybox_upstream_archive=self.upstream_archive,
+                    busybox_version="1.37.0",
+                    busybox_upstream_sha256=self.upstream_sha256,
+                )
+
+        self.assertFalse(self.output.exists())
+        self.assertFalse(
+            any(
+                path.name.startswith(".compliance")
+                for path in self.output.parent.iterdir()
+            )
+        )
+
+    def test_license_copy_failure_leaves_no_partial_output(self):
+        original_copy_required = compliance.copy_required
+
+        def fail_license_copy(source, destination):
+            if "aeroos-gpl-2.0.txt" in str(destination):
+                raise RuntimeError("license copy failure")
+            return original_copy_required(source, destination)
+
+        with patch.object(compliance, "copy_required", side_effect=fail_license_copy):
+            with self.assertRaisesRegex(RuntimeError, "license copy failure"):
+                compliance.generate(
+                    project_root=self.project,
+                    output_dir=self.output,
+                    profile="busybox",
+                    busybox_source_archive=self.busybox_source_archive,
+                    busybox_upstream_archive=self.upstream_archive,
+                    busybox_version="1.37.0",
+                    busybox_upstream_sha256=self.upstream_sha256,
+                )
+
+        self.assertFalse(self.output.exists())
+        self.assertFalse(
+            any(
+                path.name.startswith(".compliance")
+                for path in self.output.parent.iterdir()
+            )
+        )
+
+    def test_source_bundle_destination_is_refused_when_it_already_exists(self):
+        destination = self.base / "existing-aero-source.tar"
+        destination.write_bytes(b"existing evidence")
+
+        with self.assertRaisesRegex(FileExistsError, "existing source bundle"):
+            compliance.project_source_bundle(self.project, destination)
+
+        self.assertEqual(destination.read_bytes(), b"existing evidence")
+
+    def test_source_bundle_destination_symlink_is_refused(self):
+        destination = self.base / "source-bundle.tar"
+        destination.symlink_to("/tmp/external-source.tar")
+
+        with self.assertRaisesRegex(FileExistsError, "source bundle symlink"):
+            compliance.project_source_bundle(self.project, destination)
+
+        self.assertTrue(destination.is_symlink())
+
+    def test_kernel_metadata_reads_release_from_out_of_tree_build(self):
+        kernel_source = self.base / "linux"
+        kernel_source.mkdir()
+        subprocess.run(["git", "-C", str(kernel_source), "init", "--quiet"], check=True)
+        subprocess.run(
+            ["git", "-C", str(kernel_source), "config", "user.name", "Kernel Test"],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(kernel_source),
+                "config",
+                "user.email",
+                "kernel@example.invalid",
+            ],
+            check=True,
+        )
+        (kernel_source / "Makefile").write_text("fixture\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(kernel_source), "add", "Makefile"], check=True
+        )
+        subprocess.run(
+            ["git", "-C", str(kernel_source), "commit", "--quiet", "-m", "fixture"],
+            check=True,
+        )
+        build_dir = self.base / "out"
+        release_file = build_dir / "include/config/kernel.release"
+        release_file.parent.mkdir(parents=True)
+        release_file.write_text("6.18.65-Aero+\n", encoding="utf-8")
+
+        self.assertEqual(
+            compliance.kernel_source_metadata(kernel_source, build_dir),
+            (
+                subprocess.run(
+                    ["git", "-C", str(kernel_source), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip(),
+                "6.18.65-Aero+",
+            ),
         )
 
     def test_upstream_busybox_hash_must_match_source_archive(self):
@@ -266,11 +532,9 @@ class ComplianceBundleTests(unittest.TestCase):
             asset.write_bytes(b"committed unverified fixture")
         self._git("add", *blocked_paths)
         self._git("commit", "--quiet", "-m", "add blocked fixtures")
-        for relative_path in blocked_paths:
-            (self.project / relative_path).unlink()
 
         with self.assertRaisesRegex(
-            ValueError, "unverified rootfs assets are present in the committed source"
+            ValueError, "unverified rootfs asset"
         ):
             compliance.generate(
                 project_root=self.project,

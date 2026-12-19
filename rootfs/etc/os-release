@@ -1,7 +1,12 @@
-NAME="KiT Linux"
-PRETTY_NAME="KiT Linux"
-ID=kit
+NAME="AeroOS"
+PRETTY_NAME="AeroOS"
+ID=aero
 ID_LIKE=linux
 VERSION="0.1.0"
 VERSION_ID="0.1.0"
-HOME_URL="https://github.com/catTeam-OS/KiT-KERNEL"
+VARIANT="AeroOS"
+VARIANT_ID=aero
+ANSI_COLOR="36"
+HOME_URL="https://github.com/Breeze-Offical/Aero-Kernel"
+SUPPORT_URL="https://github.com/Breeze-Offical/Aero-Kernel/issues"
+BUG_REPORT_URL="https://github.com/Breeze-Offical/Aero-Kernel/issues"

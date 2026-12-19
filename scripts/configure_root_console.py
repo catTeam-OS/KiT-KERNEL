@@ -64,10 +64,12 @@ def configure_console(
         if root_password_hash is None or not _is_supported_password_hash(root_password_hash):
             raise ValueError(
                 "release console requires a valid SHA-256 or SHA-512 crypt hash via "
-                "KIT_ROOT_PASSWORD_HASH"
+                "AERO_ROOT_PASSWORD_HASH"
             )
     elif root_password_hash is not None:
-        raise ValueError("KIT_ROOT_PASSWORD_HASH is accepted only in release mode")
+        raise ValueError(
+            "AERO_ROOT_PASSWORD_HASH is accepted only in release mode"
+        )
 
     inittab_path = rootfs / "etc/inittab"
     shadow_path = rootfs / "etc/shadow"
@@ -77,7 +79,7 @@ def configure_console(
     if any(line.startswith("tty0::respawn:") for line in lines):
         raise ValueError("rootfs inittab already defines a tty0 respawn console")
     console = _DEV_CONSOLE if mode == "development" else _RELEASE_CONSOLE
-    inittab_content = inittab.rstrip("\n") + f"\n# KiT console mode: {mode}\n{console}\n"
+    inittab_content = inittab.rstrip("\n") + f"\n# AeroOS console mode: {mode}\n{console}\n"
 
     shadow_lines = shadow.splitlines()
     root_entries = [index for index, line in enumerate(shadow_lines) if line.startswith("root:")]
@@ -108,12 +110,12 @@ def main(argv: list[str] | None = None) -> int:
         configure_console(
             args.rootfs,
             args.mode,
-            os.environ.get("KIT_ROOT_PASSWORD_HASH"),
+            os.environ.get("AERO_ROOT_PASSWORD_HASH"),
         )
     except (OSError, ValueError) as error:
         print(f"ERROR: console configuration failed: {error}", file=sys.stderr)
         return 1
-    print(f"Configured {args.mode} console.")
+    print(f"AeroOS {args.mode} console configured.")
     return 0
 
 

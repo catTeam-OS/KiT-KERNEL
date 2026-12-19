@@ -1,4 +1,6 @@
-# Distribution compliance status
+# AeroOS Distribution Compliance
+
+Breeze distribution compliance for AeroOS.
 
 This document records technical compliance improvements and unresolved legal
 questions. It is not legal advice or legal clearance.
@@ -8,14 +10,16 @@ questions. It is not legal advice or legal clearance.
 - CI build workflows are configured to emit `compliance/third-party-license-inventory.csv`,
   `compliance/third-party-license-inventory.json`, and
   `compliance/SOURCE-DELIVERY.txt` alongside binary artifacts.
-- The output includes the KiT root GPL-2.0 text, Linux `COPYING` and the full
+- The output includes the AeroOS root GPL-2.0 text, Linux `COPYING` and the full
   Linux `LICENSES/` directory, BusyBox license text, and the copyright files
   installed for the exact GRUB packages used by that run.
-- A KiT source archive is generated from the exact repository commit. It
-  includes KiT build scripts, configuration, patches, and notices, but omits
+- A Breeze Aero Kernel source archive is generated from the exact repository commit. It
+  includes Aero Kernel build scripts, configuration, patches, and notices, but omits
   the Linux submodule contents and rootfs module directory. Generation fails
   if either unresolved rootfs asset appears in the source tree or committed
   archive.
+- The archive is named `corresponding-source/aero-source-<commit>.tar`, and the
+  project license text is delivered as `licenses/aeroos-gpl-2.0.txt`.
 - BusyBox source is downloaded from the versioned upstream archive, checked
   against its SHA-256, patched/configured, and archived before compilation.
   The resulting corresponding-source archive contains the applied source
@@ -24,7 +28,7 @@ questions. It is not legal advice or legal clearance.
 - CI records each installed GRUB binary package version and source package
   version from `dpkg-query`, copies its package copyright file, and records an
   exact source-package reference. GRUB is tracked separately as a
-  GPL-3.0-or-later component, not under KiT's or Linux's GPL-2.0 terms.
+  GPL-3.0-or-later component, not under AeroOS's or Linux's GPL-2.0 terms.
 - The inventory records package owners, versions, and copyright notices for
   GCC-discovered `libc.a`, `libm.a`, `libresolv.a`, and `libgcc.a` static-link
   candidates. The BusyBox configuration is static; without a linker map, the
@@ -45,7 +49,7 @@ questions. It is not legal advice or legal clearance.
 
 | Component | Version/revision evidence | License and source delivery |
 |---|---|---|
-| KiT-authored repository files | Exact KiT Git commit in each artifact | Root `LICENSE` is GPL-2.0; KiT source archive and license text are included. |
+| Aero Kernel-authored repository files | Exact Aero Kernel Git commit in each artifact | Root `LICENSE` is GPL-2.0; the Aero Kernel source archive and license text are included. |
 | Linux kernel | Exact submodule commit and kernel release recorded | `GPL-2.0 WITH Linux-syscall-note` at tree level; file-specific licenses can differ. `COPYING` and `LICENSES/` are included. Source is referenced by immutable commit but not bundled; legal review must confirm the retrieval method and artifact retention satisfy the applicable obligation. |
 | BusyBox | Version 1.37.0; upstream source archive SHA-256 verified | GPL-2.0. Patched source, resolved configuration, and license are included in the same CI artifact as the binary. |
 | GNU GRUB | Installed binary package versions and source package revisions recorded per CI run | GPL-3.0-or-later for GRUB core; package copyright files are included. The exact source package is referenced, not bundled; verify durable access with any external distribution. |
@@ -58,7 +62,7 @@ questions. It is not legal advice or legal clearance.
 ## Source delivery and remaining requirements
 
 - The kernel artifact contains an immutable Linux commit reference and the
-  matching KiT source/configuration archive. It does **not** contain the full
+  matching Aero Kernel source/configuration archive. It does **not** contain the full
   Linux source tree. Public source availability alone is not treated as proof
   that every corresponding-source obligation is satisfied. Confirm the
   delivery route, source availability period, and recipient access before
@@ -92,18 +96,18 @@ questions. It is not legal advice or legal clearance.
   verifiable versioned trust store with its attribution and update process.
   Checksums, license texts, notices, and build provenance must accompany that
   selection.
-- The current source archive is generated from the committed KiT revision;
+- The current source archive is generated from the committed Aero Kernel revision;
   uncommitted changes are not represented. Local ignored kernel modules are
   rejected from rootfs staging and are not copied or deleted.
 - Firmware binaries and legal/distribution classifications are outside this
-  remediation. `validation/firmware-required.json` is a technical requirements
+  remediation. `validation/aero-build-firmware-required.json` is a technical requirements
   inventory only; do not treat it as a license decision or bundle firmware
   based on it.
 
 ## Qualified legal review still needed
 
 1. Whether the Intel/Realtek patent condition is met by the intended complete
-   KiT distribution; the repository GPL-2.0 license alone does not establish
+   AeroOS distribution; the repository GPL-2.0 license alone does not establish
    that.
 2. Whether immutable source references for Linux and GRUB are sufficient for
    each intended distribution channel, retention period, and recipient group.

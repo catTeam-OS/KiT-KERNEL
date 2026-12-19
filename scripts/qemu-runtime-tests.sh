@@ -3,9 +3,9 @@
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
-PROC_MOUNTS="${KIT_QEMU_PROC_MOUNTS:-/proc/mounts}"
-UMOUNT_BIN="${KIT_QEMU_UMOUNT_BIN:-umount}"
-LOG_DIR="${KIT_QEMU_RUNTIME_LOG_DIR:-/tmp/qemu-runtime-test-logs}"
+PROC_MOUNTS="${AERO_QEMU_PROC_MOUNTS:-/proc/mounts}"
+UMOUNT_BIN="${AERO_QEMU_UMOUNT_BIN:-umount}"
+LOG_DIR="${AERO_QEMU_RUNTIME_LOG_DIR:-/tmp/qemu-runtime-test-logs}"
 mkdir -p "$LOG_DIR"
 SKIP_REASON=
 
@@ -31,7 +31,7 @@ assert_disposable_virtio_disk() {
 
 mount_is_active() {
     target="$1"
-    while IFS=' ' read -r source mounted rest; do
+    while IFS=' ' read -r _ mounted rest; do
         [ "$mounted" = "$target" ] && return 0
     done < "$PROC_MOUNTS"
     return 1
@@ -53,8 +53,8 @@ cleanup_test_mount() {
 }
 
 test_cpu_smp() {
-    cpuinfo_file="${KIT_QEMU_CPUINFO_FILE:-/proc/cpuinfo}"
-    cpu_online_file="${KIT_QEMU_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+    cpuinfo_file="${AERO_QEMU_CPUINFO_FILE:-/proc/cpuinfo}"
+    cpu_online_file="${AERO_QEMU_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
     model="$(grep -m 1 -E '^(model name|Hardware)[[:space:]]*:' "$cpuinfo_file" 2>/dev/null || true)"
     processors="$(grep -c '^processor[[:space:]]*:' "$cpuinfo_file" 2>/dev/null || true)"
     online="$(cat "$cpu_online_file" 2>/dev/null)" || {
@@ -114,6 +114,97 @@ test_memory() {
     [ "$bytes" -eq 16777216 ]
 }
 
+test_system_identity() {
+    [ -r /etc/os-release ] || {
+        echo "AeroOS os-release metadata is missing"
+        return 1
+    }
+    . /etc/os-release
+    [ "${NAME:-}" = "AeroOS" ] || {
+        echo "Unexpected OS name: ${NAME:-unset}"
+        return 1
+    }
+    [ "${PRETTY_NAME:-}" = "AeroOS" ] || {
+        echo "Unexpected pretty OS name: ${PRETTY_NAME:-unset}"
+        return 1
+    }
+    [ "${ID:-}" = "aero" ] || {
+        echo "Unexpected OS ID: ${ID:-unset}"
+        return 1
+    }
+    [ -r /etc/hostname ] || {
+        echo "AeroOS hostname file is missing"
+        return 1
+    }
+    expected_hostname="$(cat /etc/hostname)"
+    [ "$expected_hostname" = "aero" ] || {
+        echo "Unexpected configured hostname: $expected_hostname"
+        return 1
+    }
+    hostname -F /etc/hostname || {
+        echo "Could not apply the configured AeroOS hostname"
+        return 1
+    }
+    actual_hostname="$(hostname)"
+    [ "$actual_hostname" = "$expected_hostname" ] || {
+        echo "Runtime hostname mismatch: $actual_hostname"
+        return 1
+    }
+    [ -r /aero-runtime-expected-release ] || {
+        echo "Expected kernel release file is missing"
+        return 1
+    }
+    expected_release="$(cat /aero-runtime-expected-release)"
+    actual_release="$(uname -r)"
+    [ "$actual_release" = "$expected_release" ] || {
+        echo "Kernel release mismatch: expected $expected_release, got $actual_release"
+        return 1
+    }
+    for applet in init mount modprobe hostname uname poweroff; do
+        busybox --list | grep -Fxq "$applet" || {
+            echo "Required BusyBox applet is missing: $applet"
+            return 1
+        }
+    done
+    [ -x /init ] && [ -r /proc/1/status ] || {
+        echo "Initramfs init or PID 1 status is unavailable"
+        return 1
+    }
+    echo "OS: $PRETTY_NAME ($ID)"
+    echo "Hostname: $actual_hostname"
+    echo "Kernel release: $actual_release"
+    echo "PID 1 is active; required initramfs applets are available"
+}
+
+test_shutdown_availability() {
+    [ -x /sbin/shutdown ] || { echo "AeroOS shutdown wrapper is missing"; return 1; }
+    grep -Fq '::ctrlaltdel:/bin/reboot' /etc/inittab || {
+        echo "Ctrl-Alt-Del reboot control is missing"
+        return 1
+    }
+    grep -Fq '::shutdown:/bin/umount -a -r' /etc/inittab || {
+        echo "Shutdown unmount control is missing"
+        return 1
+    }
+    for applet in reboot halt poweroff shutdown; do
+        busybox --list | grep -Fxq "$applet" || {
+            echo "Required shutdown applet is missing: $applet"
+            return 1
+        }
+    done
+    echo "Shutdown wrapper, reboot control, and PID 1 shutdown hooks are available for availability testing"
+}
+
+test_guest_shutdown() {
+    SKIP_REASON="Guest shutdown execution requires a dedicated poweroff QEMU boot"
+    return 77
+}
+
+test_guest_reboot() {
+    SKIP_REASON="Guest reboot execution requires a dedicated reboot QEMU boot"
+    return 77
+}
+
 test_virtio_blk() {
     modprobe virtio_blk || { echo "modprobe virtio_blk failed"; return 1; }
     grep -q '^virtio_blk ' /proc/modules || { echo "virtio_blk is not listed as loaded"; return 1; }
@@ -137,15 +228,15 @@ test_storage_ext2() {
     modprobe virtio_blk || { echo "Could not load virtio_blk"; return 1; }
     assert_disposable_virtio_disk /dev/vda || return 1
     mkfs.ext2 /dev/vda || { echo "BusyBox mkfs.ext2 failed"; return 1; }
-    mount_dir=/mnt/kit-test-ext2
+    mount_dir=/mnt/aero-test-ext2
     mkdir -p "$mount_dir"
     mount -t ext2 /dev/vda "$mount_dir" || { echo "Could not mount ext2 on /dev/vda"; return 1; }
     mount_is_active "$mount_dir" || { echo "ext2 mount did not become active"; return 1; }
-    printf '%s\n' 'KiT disposable ext2 readback' > "$mount_dir/readback.txt" || {
+    printf '%s\n' 'AeroOS disposable ext2 readback' > "$mount_dir/readback.txt" || {
         echo "Could not write ext2 readback file"
         return 1
     }
-    printf '%s\n' 'KiT disposable ext2 readback' > /tmp/ext2-expected.txt || {
+    printf '%s\n' 'AeroOS disposable ext2 readback' > /tmp/ext2-expected.txt || {
         echo "Could not write ext2 expected file"
         return 1
     }
@@ -163,15 +254,15 @@ test_vfat() {
     modprobe vfat || { echo "Could not load vfat"; return 1; }
     assert_disposable_virtio_disk /dev/vde || return 1
     mkfs.vfat /dev/vde || { echo "BusyBox mkfs.vfat failed"; return 1; }
-    mount_dir=/mnt/kit-test-vfat
+    mount_dir=/mnt/aero-test-vfat
     mkdir -p "$mount_dir"
     mount -t vfat /dev/vde "$mount_dir" || { echo "Could not mount vfat on /dev/vde"; return 1; }
     mount_is_active "$mount_dir" || { echo "VFAT mount did not become active"; return 1; }
-    printf '%s\n' 'KiT disposable VFAT readback' > "$mount_dir/readback.txt" || {
+    printf '%s\n' 'AeroOS disposable VFAT readback' > "$mount_dir/readback.txt" || {
         echo "Could not write VFAT readback file"
         return 1
     }
-    printf '%s\n' 'KiT disposable VFAT readback' > /tmp/vfat-expected.txt || {
+    printf '%s\n' 'AeroOS disposable VFAT readback' > /tmp/vfat-expected.txt || {
         echo "Could not write VFAT expected file"
         return 1
     }
@@ -233,12 +324,12 @@ test_graphics() {
 }
 
 test_module_dependencies() {
-    modules_file="${KIT_QEMU_PROC_MODULES_FILE:-/proc/modules}"
-    softdep_file="${KIT_QEMU_MODULES_SOFTDEP_FILE:-/lib/modules/$(uname -r)/modules.softdep}"
-    alias_file="${KIT_QEMU_MODULES_ALIAS_FILE:-/lib/modules/$(uname -r)/modules.alias}"
-    builtin_file="${KIT_QEMU_MODULES_BUILTIN_FILE:-/lib/modules/$(uname -r)/modules.builtin}"
-    modprobe_bin="${KIT_QEMU_MODPROBE_BIN:-/sbin/modprobe}"
-    rmmod_bin="${KIT_QEMU_RMMOD_BIN:-rmmod}"
+    modules_file="${AERO_QEMU_PROC_MODULES_FILE:-/proc/modules}"
+    softdep_file="${AERO_QEMU_MODULES_SOFTDEP_FILE:-/lib/modules/$(uname -r)/modules.softdep}"
+    alias_file="${AERO_QEMU_MODULES_ALIAS_FILE:-/lib/modules/$(uname -r)/modules.alias}"
+    builtin_file="${AERO_QEMU_MODULES_BUILTIN_FILE:-/lib/modules/$(uname -r)/modules.builtin}"
+    modprobe_bin="${AERO_QEMU_MODPROBE_BIN:-/sbin/modprobe}"
+    rmmod_bin="${AERO_QEMU_RMMOD_BIN:-rmmod}"
     btrfs_modules="btrfs xor zstd_compress raid6_pq blake2b_generic xxhash_generic crc32c_cryptoapi"
 
     [ -r "$modules_file" ] || { echo "Could not read loaded module list: $modules_file"; return 1; }
@@ -330,15 +421,15 @@ test_btrfs() {
         modprobe "$module" || { echo "Could not load Btrfs checksum module $module"; return 1; }
     done
     modprobe btrfs || { echo "Could not load btrfs"; return 1; }
-    mount_dir=/mnt/kit-test-btrfs
+    mount_dir=/mnt/aero-test-btrfs
     mkdir -p "$mount_dir"
     mount -t btrfs /dev/vdb "$mount_dir" || { echo "Could not mount Btrfs on /dev/vdb"; return 1; }
     mount_is_active "$mount_dir" || { echo "Btrfs mount did not become active"; return 1; }
-    printf '%s\n' 'KiT disposable Btrfs readback' > "$mount_dir/readback.txt" || {
+    printf '%s\n' 'AeroOS disposable Btrfs readback' > "$mount_dir/readback.txt" || {
         echo "Could not write Btrfs readback file"
         return 1
     }
-    printf '%s\n' 'KiT disposable Btrfs readback' > /tmp/btrfs-expected.txt || {
+    printf '%s\n' 'AeroOS disposable Btrfs readback' > /tmp/btrfs-expected.txt || {
         echo "Could not write Btrfs expected file"
         return 1
     }
@@ -358,15 +449,15 @@ test_xfs_mount() {
     }
     assert_disposable_virtio_disk /dev/vdc || return 1
     modprobe xfs || { echo "Could not load xfs"; return 1; }
-    mount_dir=/mnt/kit-test-xfs
+    mount_dir=/mnt/aero-test-xfs
     mkdir -p "$mount_dir"
     mount -t xfs /dev/vdc "$mount_dir" || { echo "Could not mount XFS on /dev/vdc"; return 1; }
     mount_is_active "$mount_dir" || { echo "XFS mount did not become active"; return 1; }
-    printf '%s\n' 'KiT disposable XFS readback' > "$mount_dir/readback.txt" || {
+    printf '%s\n' 'AeroOS disposable XFS readback' > "$mount_dir/readback.txt" || {
         echo "Could not write XFS readback file"
         return 1
     }
-    printf '%s\n' 'KiT disposable XFS readback' > /tmp/xfs-expected.txt || {
+    printf '%s\n' 'AeroOS disposable XFS readback' > /tmp/xfs-expected.txt || {
         echo "Could not write XFS expected file"
         return 1
     }
@@ -386,15 +477,15 @@ test_f2fs_mount() {
     }
     assert_disposable_virtio_disk /dev/vdd || return 1
     modprobe f2fs || { echo "Could not load f2fs"; return 1; }
-    mount_dir=/mnt/kit-test-f2fs
+    mount_dir=/mnt/aero-test-f2fs
     mkdir -p "$mount_dir"
     mount -t f2fs /dev/vdd "$mount_dir" || { echo "Could not mount F2FS on /dev/vdd"; return 1; }
     mount_is_active "$mount_dir" || { echo "F2FS mount did not become active"; return 1; }
-    printf '%s\n' 'KiT disposable F2FS readback' > "$mount_dir/readback.txt" || {
+    printf '%s\n' 'AeroOS disposable F2FS readback' > "$mount_dir/readback.txt" || {
         echo "Could not write F2FS readback file"
         return 1
     }
-    printf '%s\n' 'KiT disposable F2FS readback' > /tmp/f2fs-expected.txt || {
+    printf '%s\n' 'AeroOS disposable F2FS readback' > /tmp/f2fs-expected.txt || {
         echo "Could not write F2FS expected file"
         return 1
     }
@@ -412,21 +503,21 @@ test_stability() {
     echo "Kernel messages containing warning/error/failure/panic indicators:"
     grep -Ei 'warning|failed|error|panic|oops|BUG:' /tmp/kernel-dmesg-final.txt || echo "None"
 
-    fatal="$(grep -Ei 'Kernel panic|Oops:|BUG:|general protection fault|unable to handle kernel|WARNING: CPU' /tmp/kernel-dmesg-final.txt)"
+    fatal="$(grep -Ei 'Kernel panic|Oops:|BUG:|general protection fault|unable to handle kernel|WARNING: CPU|Call Trace:|KASAN:|KCSAN:|list corruption|refcount_t:|stack-protector|soft lockup|hard lockup|RIP:|RIP [a-z]+' /tmp/kernel-dmesg-final.txt || true)"
     if [ -n "$fatal" ]; then
         echo "Fatal kernel diagnostic(s):"
         echo "$fatal"
         return 1
     fi
 
-    driver_failure="$(grep -Ei '(virtio(_blk|_net|_gpu)?|virtio-pci|drm|btrfs|xfs|f2fs|vfat).*(probe failed|initialization failed|failed to initialize|driver.*failed|error)|BTRFS error|EXT4-fs error|XFS.*error|F2FS.*error' /tmp/kernel-dmesg-final.txt)"
+    driver_failure="$(grep -Ei '(virtio(_blk|_net|_gpu)?|virtio-pci|drm|btrfs|xfs|f2fs|vfat).*(probe failed|initialization failed|failed to initialize|driver.*failed|error)|BTRFS error|EXT4-fs error|XFS.*error|F2FS.*error' /tmp/kernel-dmesg-final.txt || true)"
     if [ -n "$driver_failure" ]; then
         echo "Tested virtual-driver initialization failure(s):"
         echo "$driver_failure"
         return 1
     fi
 
-    warnings="$(grep -E 'WARNING:' /tmp/kernel-dmesg-final.txt)"
+    warnings="$(grep -E 'WARNING:' /tmp/kernel-dmesg-final.txt || true)"
     if [ -n "$warnings" ]; then
         echo "Kernel warning(s):"
         echo "$warnings"
@@ -442,15 +533,18 @@ run_test() {
     output="$LOG_DIR/$id.log"
     SKIP_REASON=
     echo "TEST_BEGIN|$id"
-    "$function" > "$output" 2>&1
-    result=$?
+    if "$function" > "$output" 2>&1; then
+        result=0
+    else
+        result=$?
+    fi
     mount_dir=
     case "$id" in
-        storage_ext2) mount_dir=/mnt/kit-test-ext2 ;;
-        filesystem_vfat) mount_dir=/mnt/kit-test-vfat ;;
-        filesystem_btrfs) mount_dir=/mnt/kit-test-btrfs ;;
-        filesystem_xfs_mount) mount_dir=/mnt/kit-test-xfs ;;
-        filesystem_f2fs_mount) mount_dir=/mnt/kit-test-f2fs ;;
+        storage_ext2) mount_dir=/mnt/aero-test-ext2 ;;
+        filesystem_vfat) mount_dir=/mnt/aero-test-vfat ;;
+        filesystem_btrfs) mount_dir=/mnt/aero-test-btrfs ;;
+        filesystem_xfs_mount) mount_dir=/mnt/aero-test-xfs ;;
+        filesystem_f2fs_mount) mount_dir=/mnt/aero-test-f2fs ;;
     esac
     if [ -n "$mount_dir" ]; then
         cleanup_test_mount "$mount_dir" >> "$output" 2>&1 || result=1
@@ -470,10 +564,14 @@ run_test() {
     echo "TEST_RESULT|$id|$status|$reason"
 }
 
-if [ "${KIT_QEMU_RUNTIME_LIBRARY_ONLY:-0}" != 1 ]; then
-    echo "KiT runtime suite: $(uname -r)"
+if [ "${AERO_QEMU_RUNTIME_LIBRARY_ONLY:-0}" != 1 ]; then
+    echo "Aero Kernel runtime suite: $(uname -r)"
+    run_test system_identity test_system_identity
     run_test cpu_smp test_cpu_smp
     run_test memory test_memory
+    run_test shutdown_availability test_shutdown_availability
+    run_test guest_shutdown test_guest_shutdown
+    run_test guest_reboot test_guest_reboot
     run_test virtio_blk test_virtio_blk
     run_test storage_ext2 test_storage_ext2
     run_test network test_network

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+for tool in cp make grep; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: required tool not found: $tool" >&2
+        exit 1
+    fi
+done
+
 if [[ $# -ne 2 ]]; then
     echo "Usage: $0 <busybox-source-dir> <config-file>" >&2
     exit 2

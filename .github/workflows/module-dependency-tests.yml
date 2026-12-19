@@ -1,4 +1,4 @@
-name: Module dependency validation tests
+name: Aero Kernel module dependency validation tests
 
 on:
   pull_request:
@@ -13,14 +13,18 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 jobs:
-  unit:
-    name: Validate synthetic module trees
+  aero-module-tests:
+    name: Validate Aero Kernel synthetic module trees
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout KiT
+      - name: Checkout AeroOS source
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Run module dependency validator tests
+      - name: Run Aero Kernel module dependency validator tests
         run: python3 -m unittest discover -s tests -p 'test_validate_modules.py' -v

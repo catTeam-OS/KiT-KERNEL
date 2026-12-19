@@ -16,7 +16,7 @@ class _HTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"KiT HTTP test\n")
+        self.wfile.write(b"AeroOS HTTP test\n")
 
     def log_message(self, _format, *_args):
         pass
@@ -31,6 +31,7 @@ class _ConnectionProbe:
         self.listener.settimeout(4)
         self.port = self.listener.getsockname()[1]
         self.connection_received = False
+        self.closed = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -40,11 +41,16 @@ class _ConnectionProbe:
             self.connection_received = True
             connection.close()
         except TimeoutError:
-            pass
+            if not self.closed:
+                raise
+        except OSError:
+            if not self.closed:
+                raise
         finally:
             self.listener.close()
 
     def close(self):
+        self.closed = True
         self.listener.close()
         self.thread.join(timeout=5)
 

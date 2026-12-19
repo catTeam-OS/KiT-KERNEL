@@ -1,2 +1,40 @@
 #!/bin/sh
-exec /bin/busybox init
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+echo "AeroOS"
+echo "Aero Kernel $(uname -r 2>/dev/null || echo unknown)"
+echo "Starting system..."
+
+MOUNT_BIN="${AERO_INIT_MOUNT:-mount}"
+"$MOUNT_BIN" -t devtmpfs devtmpfs /dev >/dev/null 2>&1 || {
+    echo "AeroOS startup warning: could not mount /dev" >&2
+    dev_mount_failed=1
+}
+"$MOUNT_BIN" -t proc proc /proc >/dev/null 2>&1 || {
+    echo "AeroOS startup warning: could not mount /proc" >&2
+    proc_mount_failed=1
+}
+"$MOUNT_BIN" -t sysfs sysfs /sys >/dev/null 2>&1 || {
+    echo "AeroOS startup warning: could not mount /sys" >&2
+}
+
+if [ "${dev_mount_failed:-0}" = 1 ] || [ "${proc_mount_failed:-0}" = 1 ]; then
+    echo "AeroOS startup error: critical virtual filesystems are unavailable" >&2
+    if [ -x /bin/sh ]; then
+        exec /bin/sh
+    fi
+    exit 1
+fi
+
+BUSYBOX_BIN="${AERO_INIT_BUSYBOX:-/bin/busybox}"
+if [ -x "$BUSYBOX_BIN" ]; then
+    exec "$BUSYBOX_BIN" init
+fi
+
+echo "AeroOS startup error: BusyBox init is unavailable" >&2
+if [ -x /bin/sh ]; then
+    exec /bin/sh
+fi
+exit 1

@@ -73,7 +73,7 @@ for line in Path(sys.argv[-1]).read_text(encoding="utf-8").splitlines():
         (self.module_dir / "modules.builtin.modinfo").write_bytes(
             b"builtin.firmware=missing.bin\0"
         )
-        output = self.base / "validation/firmware-required.json"
+        output = self.base / "validation/aero-build-firmware-required.json"
         total, missing = write_inventory(
             self.module_dir,
             output,

@@ -12,7 +12,7 @@ int main(void)
 {
     int ret;
     const char *host = "example.com";
-    const char *pers = "KiT HTTPS test";
+    const char *pers = "AeroOS HTTPS test";
     unsigned char buffer[4096];
 
     mbedtls_net_context server;

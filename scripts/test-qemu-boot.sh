@@ -10,16 +10,68 @@ KERNEL="$1"
 INITRAMFS="$2"
 EXPECTED_RELEASE="$3"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK_DIR="${QEMU_TEST_WORK_DIR:-$(mktemp -d)}"
+
+case "$EXPECTED_RELEASE" in
+    *-Aero|*-Aero+) ;;
+    *)
+        echo "ERROR: expected kernel release does not have the Aero suffix: $EXPECTED_RELEASE" >&2
+        exit 1
+        ;;
+esac
+if [[ ! -r "$KERNEL" ]]; then
+    echo "ERROR: kernel image is not readable: $KERNEL" >&2
+    exit 1
+fi
+if [[ ! -r "$INITRAMFS" ]]; then
+    echo "ERROR: initramfs is not readable: $INITRAMFS" >&2
+    exit 1
+fi
+for tool in timeout qemu-system-x86_64 mktemp mkdir cp chmod sed grep dirname realpath grub-mkrescue grub2-mkrescue xorriso; do
+    if [[ "$tool" == grub-mkrescue || "$tool" == grub2-mkrescue ]]; then
+        continue
+    fi
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: required tool not found: $tool" >&2
+        exit 1
+    fi
+done
+if ! command -v grub-mkrescue >/dev/null 2>&1 && ! command -v grub2-mkrescue >/dev/null 2>&1; then
+    echo "ERROR: grub-mkrescue or grub2-mkrescue is required" >&2
+    exit 1
+fi
+OVMF_CODE=""
+for candidate in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do
+    if [[ -f "$candidate" ]]; then OVMF_CODE="$candidate"; break; fi
+done
+OVMF_VARS=""
+for candidate in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/qemu/OVMF_VARS.fd; do
+    if [[ -f "$candidate" ]]; then OVMF_VARS="$candidate"; break; fi
+done
+if [[ -z "$OVMF_CODE" || -z "$OVMF_VARS" ]]; then
+    echo "ERROR: OVMF code and variable firmware files are required" >&2
+    exit 1
+fi
+
+if [[ -n "${AERO_QEMU_TEST_WORK_DIR:-}" ]]; then
+    WORK_DIR="$(realpath -m "$AERO_QEMU_TEST_WORK_DIR")"
+    if [[ -e "$WORK_DIR" || -L "$WORK_DIR" ]]; then
+        echo "ERROR: refusing to reuse existing QEMU work directory: $WORK_DIR" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$WORK_DIR")"
+    mkdir "$WORK_DIR"
+else
+    WORK_DIR="$(mktemp -d)"
+fi
 LOG="$WORK_DIR/serial.log"
 ISO_ROOT="$WORK_DIR/iso-root"
-BOOT_ISO="$WORK_DIR/kit-qemu-test.iso"
+BOOT_ISO="$WORK_DIR/aero-qemu-test.iso"
 
-mkdir -p "$ISO_ROOT/boot/grub" "$ISO_ROOT/KiT"
+mkdir -p "$ISO_ROOT/boot/grub" "$ISO_ROOT/AeroOS"
 
-cp "$KERNEL" "$ISO_ROOT/KiT/vmlinuz-KiT"
-cp "$INITRAMFS" "$ISO_ROOT/KiT/initramfs-KiT.img"
-cp "$PROJECT_DIR/kit-usb-grub.cfg" "$ISO_ROOT/boot/grub/grub.cfg"
+cp "$KERNEL" "$ISO_ROOT/AeroOS/vmlinuz-Aero"
+cp "$INITRAMFS" "$ISO_ROOT/AeroOS/initramfs-aero.img"
+cp "$PROJECT_DIR/aero-usb-grub.cfg" "$ISO_ROOT/boot/grub/grub.cfg"
 
 if command -v grub-mkrescue >/dev/null 2>&1; then
     grub-mkrescue -o "$BOOT_ISO" "$ISO_ROOT"
@@ -30,40 +82,13 @@ else
     exit 1
 fi
 
-OVMF_CODE=""
-for candidate in \
-    /usr/share/OVMF/OVMF_CODE_4M.fd \
-    /usr/share/OVMF/OVMF_CODE.fd \
-    /usr/share/qemu/OVMF_CODE.fd; do
-    if [[ -f "$candidate" ]]; then
-        OVMF_CODE="$candidate"
-        break
-    fi
-done
-
-OVMF_VARS=""
-for candidate in \
-    /usr/share/OVMF/OVMF_VARS_4M.fd \
-    /usr/share/OVMF/OVMF_VARS.fd \
-    /usr/share/qemu/OVMF_VARS.fd; do
-    if [[ -f "$candidate" ]]; then
-        OVMF_VARS="$candidate"
-        break
-    fi
-done
-
-if [[ -z "$OVMF_CODE" || -z "$OVMF_VARS" ]]; then
-    echo "ERROR: OVMF code and variable firmware files are required" >&2
-    exit 1
-fi
-
 cp "$OVMF_VARS" "$WORK_DIR/OVMF_VARS.fd"
 chmod u+w "$WORK_DIR/OVMF_VARS.fd"
 
 : > "$LOG"
 
 set +e
-timeout 90s qemu-system-x86_64 \
+timeout --signal=TERM --kill-after=5s 90s qemu-system-x86_64 \
     -machine q35 \
     -cpu max \
     -m 512 \
@@ -98,5 +123,5 @@ if ! grep -Fq "Run /init as init process" "$LOG"; then
 fi
 
 cp "$LOG" "$WORK_DIR/boot.log"
-echo "QEMU OVMF/GRUB/initramfs boot test passed."
-echo "Boot log: $LOG"
+echo "AeroOS UEFI boot test passed."
+echo "Serial log: $LOG"

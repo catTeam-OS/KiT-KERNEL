@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 SPEC = importlib.util.spec_from_file_location(
-    "kit_qemu_runtime", SCRIPTS / "test-qemu-runtime.py"
+    "aero_qemu_runtime", SCRIPTS / "test-qemu-runtime.py"
 )
 assert SPEC is not None and SPEC.loader is not None
 runtime = importlib.util.module_from_spec(SPEC)
@@ -66,6 +67,490 @@ class QemuRuntimeSafetyTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_qemu_boot_work_dir_uses_aero_name_and_preserves_default(self):
+        boot_script = (SCRIPTS / "test-qemu-boot.sh").read_text(encoding="utf-8")
+        lines = boot_script.splitlines()
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.startswith('if [[ -n "${AERO_QEMU_TEST_WORK_DIR:-}" ]]')
+        )
+        end = next(index for index in range(start + 1, len(lines)) if lines[index] == "fi")
+        setup = "\n".join(lines[start : end + 1])
+        aero_work_dir = self.base / "aero-work"
+        legacy_work_dir = self.base / "legacy-work"
+        environment = dict(os.environ)
+        environment["TMPDIR"] = str(self.base)
+
+        def resolve(variables):
+            test_environment = environment.copy()
+            test_environment.pop("AERO_QEMU_TEST_WORK_DIR", None)
+            test_environment.update(variables)
+            result = subprocess.run(
+                ["bash", "-c", f'{setup}\nprintf "%s" "$WORK_DIR"'],
+                capture_output=True,
+                text=True,
+                env=test_environment,
+                check=True,
+            )
+            return Path(result.stdout)
+
+        self.assertEqual(resolve({"AERO_QEMU_TEST_WORK_DIR": str(aero_work_dir)}), aero_work_dir)
+        default_work_dir = resolve({"QEMU_TEST_WORK_DIR": str(legacy_work_dir)})
+        self.assertTrue(default_work_dir.is_dir())
+        self.assertEqual(default_work_dir.parent, self.base)
+        self.assertNotEqual(default_work_dir, legacy_work_dir)
+
+    def test_qemu_boot_refuses_to_overwrite_an_existing_work_directory(self):
+        work_dir = self.base / "existing-boot-work"
+        work_dir.mkdir()
+        sentinel = work_dir / "preserve.log"
+        sentinel.write_text("existing log\n", encoding="utf-8")
+        dummy_kernel = self.base / "kernel.fixture"
+        dummy_kernel.write_bytes(b"fixture")
+        dummy_initramfs = self.base / "initramfs.fixture"
+        dummy_initramfs.write_bytes(b"fixture")
+        environment = dict(os.environ)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(work_dir)
+
+        result = subprocess.run(
+            [
+                "bash",
+                str(SCRIPTS / "test-qemu-boot.sh"),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to reuse existing QEMU work directory", result.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing log\n")
+
+    def test_qemu_gui_missing_realpath_fails_before_work_directory_creation(self):
+        utility_bin = self.base / "gui-no-realpath-bin"
+        utility_bin.mkdir()
+        dummy_kernel = self.base / "gui-realpath-kernel.fixture"
+        dummy_kernel.write_bytes(b"fixture")
+        dummy_initramfs = self.base / "gui-realpath-initramfs.fixture"
+        dummy_initramfs.write_bytes(b"fixture")
+        work_dir = self.base / "gui-realpath-work"
+        environment = dict(os.environ)
+        environment["PATH"] = str(utility_bin)
+
+        result = subprocess.run(
+            [
+                "/bin/bash",
+                str(SCRIPTS / "test-qemu-gui.sh"),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+                str(work_dir),
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required tool not found: realpath", result.stderr)
+        self.assertFalse(work_dir.exists())
+
+    def test_qemu_boot_missing_utility_fails_before_work_directory_creation(self):
+        dummy_kernel = self.base / "kernel.fixture"
+        dummy_kernel.write_bytes(b"fixture")
+        dummy_initramfs = self.base / "initramfs.fixture"
+        dummy_initramfs.write_bytes(b"fixture")
+        utility_bin = self.base / "missing-boot-utility-bin"
+        utility_bin.mkdir()
+        work_dir = self.base / "missing-boot-utility-work"
+        environment = dict(os.environ)
+        environment["PATH"] = str(utility_bin)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(work_dir)
+
+        result = subprocess.run(
+            [
+                "/bin/bash",
+                str(SCRIPTS / "test-qemu-boot.sh"),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required tool not found", result.stderr)
+        self.assertFalse(work_dir.exists())
+
+    def test_qemu_bios_missing_arguments_and_existing_output_are_rejected(self):
+        bios_script = SCRIPTS / "test-qemu-bios.sh"
+        missing = subprocess.run(
+            ["bash", str(bios_script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("Usage:", missing.stderr)
+
+        work_dir = self.base / "existing-bios-work"
+        work_dir.mkdir()
+        sentinel = work_dir / "preserve.log"
+        sentinel.write_text("existing BIOS log\n", encoding="utf-8")
+        dummy_kernel = self.base / "kernel.fixture"
+        dummy_kernel.write_bytes(b"fixture")
+        dummy_initramfs = self.base / "initramfs.fixture"
+        dummy_initramfs.write_bytes(b"fixture")
+        environment = dict(os.environ)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(work_dir)
+        existing = subprocess.run(
+            [
+                "bash",
+                str(bios_script),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(existing.returncode, 1)
+        self.assertIn("refusing to reuse existing QEMU work directory", existing.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing BIOS log\n")
+
+        protected = self.base / "must-not-be-created"
+        environment = dict(os.environ)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(protected)
+        missing_inputs = subprocess.run(
+            [
+                "bash",
+                str(bios_script),
+                str(self.base / "missing-kernel"),
+                str(self.base / "missing-initramfs"),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(missing_inputs.returncode, 1)
+        self.assertIn("kernel image is not readable", missing_inputs.stderr)
+        self.assertFalse(protected.exists())
+
+        missing_utility_dir = self.base / "missing-utility-bin"
+        missing_utility_dir.mkdir()
+        missing_utility_work = self.base / "missing-utility-work"
+        environment = dict(os.environ)
+        environment["PATH"] = str(missing_utility_dir)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(missing_utility_work)
+        missing_utility = subprocess.run(
+            [
+                "/bin/bash",
+                str(bios_script),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(missing_utility.returncode, 1)
+        self.assertIn("required tool not found", missing_utility.stderr)
+        self.assertFalse(missing_utility_work.exists())
+
+        dirname_work = self.base / "missing-dirname-work"
+        dirname_bin = self.base / "dirname-missing-bin"
+        dirname_bin.mkdir()
+        for tool in (
+            "timeout",
+            "qemu-system-x86_64",
+            "mktemp",
+            "mkdir",
+            "cp",
+            "grep",
+            "sed",
+            "realpath",
+            "grub-mkrescue",
+        ):
+            resolved = shutil.which(tool)
+            if resolved:
+                (dirname_bin / tool).symlink_to(resolved)
+        environment = dict(os.environ)
+        environment["PATH"] = str(dirname_bin)
+        environment["AERO_QEMU_TEST_WORK_DIR"] = str(dirname_work)
+        missing_dirname = subprocess.run(
+            [
+                "/bin/bash",
+                str(bios_script),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(missing_dirname.returncode, 1)
+        self.assertIn("required tool not found: dirname", missing_dirname.stderr)
+        self.assertFalse(dirname_work.exists())
+
+        script_text = bios_script.read_text(encoding="utf-8")
+        for tool in (
+            "timeout",
+            "qemu-system-x86_64",
+            "mktemp",
+            "mkdir",
+            "cp",
+            "grep",
+            "sed",
+            "dirname",
+        ):
+            self.assertIn(tool, script_text)
+
+    def test_shutdown_and_reboot_results_are_distinguished_from_availability(self):
+        guest_script = (SCRIPTS / "qemu-runtime-tests.sh").read_text(encoding="utf-8")
+        host_script = (SCRIPTS / "test-qemu-runtime.py").read_text(encoding="utf-8")
+        self.assertIn("test_shutdown_availability()", guest_script)
+        self.assertIn("test_guest_shutdown()", guest_script)
+        self.assertIn("test_guest_reboot()", guest_script)
+        self.assertIn("return 77", guest_script)
+        self.assertIn("dedicated poweroff QEMU boot", guest_script)
+        self.assertIn("dedicated reboot QEMU boot", guest_script)
+        self.assertIn('"shutdown_availability"', host_script)
+        self.assertIn('"guest_shutdown"', host_script)
+        self.assertIn('"guest_reboot"', host_script)
+
+    def test_qemu_gui_refuses_to_overwrite_an_existing_work_directory(self):
+        work_dir = self.base / "existing-gui-work"
+        work_dir.mkdir()
+        sentinel = work_dir / "preserve.log"
+        sentinel.write_text("existing log\n", encoding="utf-8")
+        dummy_kernel = self.base / "gui-kernel.fixture"
+        dummy_kernel.write_bytes(b"fixture")
+        dummy_initramfs = self.base / "gui-initramfs.fixture"
+        dummy_initramfs.write_bytes(b"fixture")
+
+        result = subprocess.run(
+            [
+                "bash",
+                str(SCRIPTS / "test-qemu-gui.sh"),
+                str(dummy_kernel),
+                str(dummy_initramfs),
+                "6.18.65-Aero+",
+                str(work_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to reuse existing QEMU work directory", result.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing log\n")
+
+    def test_local_qemu_helper_refuses_to_overwrite_existing_test_directory(self):
+        home = self.base / "home"
+        test_dir = home / "Aero-Testing/kernel/qemu-test"
+        test_dir.mkdir(parents=True)
+        sentinel = test_dir / "preserve.log"
+        sentinel.write_text("existing log\n", encoding="utf-8")
+        environment = dict(os.environ)
+        environment["HOME"] = str(home)
+
+        result = subprocess.run(
+            ["bash", str(SCRIPTS / "test-qemu-local.sh")],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to reuse existing local QEMU test directory", result.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "existing log\n")
+
+    def test_local_qemu_helper_refuses_symlink_into_legacy_evidence(self):
+        home = self.base / "symlink-home"
+        legacy_root = home / "KiT-Testing"
+        legacy_root.mkdir(parents=True)
+        aero_root = home / "Aero-Testing"
+        aero_root.symlink_to(legacy_root, target_is_directory=True)
+        environment = dict(os.environ)
+        environment["HOME"] = str(home)
+
+        result = subprocess.run(
+            ["bash", str(SCRIPTS / "test-qemu-local.sh")],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to write Aero QEMU evidence", result.stderr)
+        self.assertFalse((legacy_root / "kernel/qemu-test").exists())
+
+    def test_local_qemu_helper_missing_tool_fails_before_test_directory_creation(self):
+        home = self.base / "missing-tool-home"
+        utility_bin = self.base / "missing-local-tool-bin"
+        utility_bin.mkdir()
+        environment = dict(os.environ)
+        environment["HOME"] = str(home)
+        environment["PATH"] = str(utility_bin)
+
+        result = subprocess.run(
+            ["/bin/bash", str(SCRIPTS / "test-qemu-local.sh")],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required tool not found", result.stderr)
+        self.assertFalse((home / "Aero-Testing/kernel/qemu-test").exists())
+
+    def test_runtime_root_uses_aero_override_and_ignores_legacy_alias(self):
+        aero_root = self.base / "aero-runtime"
+        with mock.patch.dict(
+            os.environ, {"AERO_QEMU_RUNTIME_ROOT": str(aero_root)}, clear=True
+        ):
+            self.assertEqual(runtime._runtime_test_root(), aero_root.resolve())
+
+        with (
+            mock.patch.dict(
+                os.environ, {"KIT_QEMU_RUNTIME_ROOT": str(self.base / "legacy")}, clear=True
+            ),
+            mock.patch.object(Path, "home", return_value=self.base),
+        ):
+            self.assertEqual(
+                runtime._runtime_test_root(),
+                (self.base / "Aero-Testing/kernel/qemu-runtime-suite").resolve(),
+            )
+
+    def test_runtime_cli_refuses_legacy_evidence_root(self):
+        stderr = io.StringIO()
+        legacy_root = self.base / "KiT-Testing/kernel/qemu-runtime-suite"
+        with (
+            mock.patch.object(Path, "home", return_value=self.base),
+            mock.patch.object(runtime, "TEST_ROOT", legacy_root),
+            mock.patch.object(sys, "argv", ["test-qemu-runtime.py"]),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(runtime.main(), 1)
+        self.assertIn("refusing to write Aero QEMU evidence", stderr.getvalue())
+        self.assertFalse(legacy_root.exists())
+
+    def test_runtime_cli_does_not_discover_legacy_artifact(self):
+        aero = self.base / "aero-kernel-x86_64.tar.gz"
+        legacy = self.base / "kit-kernel-x86_64.tar.gz"
+        legacy.write_bytes(b"legacy artifact")
+        stderr = io.StringIO()
+
+        with (
+            mock.patch.object(runtime, "AERO_ARTIFACT", aero),
+            mock.patch.object(sys, "argv", ["test-qemu-runtime.py"]),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(runtime.main(), 1)
+        self.assertIn(str(aero), stderr.getvalue())
+
+    def test_aero_boot_members_are_resolved_and_legacy_layout_is_rejected(self):
+        release = "6.18.65-Aero+"
+        manifest = {
+            f"boot/aero-vmlinuz-{release}": "0" * 64,
+            "boot/initramfs-aero.img": "1" * 64,
+        }
+        build_info = (
+            f"kernel_image_member=boot/aero-vmlinuz-{release}\n"
+            "initramfs_member=boot/initramfs-aero.img\n"
+        )
+        self.assertEqual(
+            runtime.resolve_boot_member(
+                manifest,
+                build_info,
+                "kernel_image_member",
+                f"boot/aero-vmlinuz-{release}",
+                "kernel image",
+            ),
+            f"./boot/aero-vmlinuz-{release}",
+        )
+        self.assertEqual(
+            runtime.resolve_boot_member(
+                manifest,
+                build_info,
+                "initramfs_member",
+                "boot/initramfs-aero.img",
+                "initramfs",
+            ),
+            "./boot/initramfs-aero.img",
+        )
+        with self.assertRaisesRegex(runtime.SuiteError, "unsupported kernel_image_member"):
+            runtime.resolve_boot_member(
+                {"boot/vmlinuz-6.18.65-KiT+": "0" * 64},
+                "kernel_image_member=boot/vmlinuz-6.18.65-KiT+\n",
+                "kernel_image_member",
+                "boot/aero-vmlinuz-6.18.65-KiT+",
+                "kernel image",
+            )
+
+    def test_aero_metadata_members_are_required(self):
+        self.assertEqual(
+            runtime.resolve_metadata_member(
+                {"aero-build-info.txt": "0" * 64},
+                "aero-build-info.txt",
+                "build information",
+            ),
+            "./aero-build-info.txt",
+        )
+        self.assertEqual(
+            runtime.resolve_metadata_member(
+                {"boot/aero-kernel-release.txt": "1" * 64},
+                "boot/aero-kernel-release.txt",
+                "kernel release",
+            ),
+            "./boot/aero-kernel-release.txt",
+        )
+
+        with self.assertRaisesRegex(runtime.SuiteError, "missing build information metadata"):
+            runtime.resolve_metadata_member(
+                {"build-info.txt": "2" * 64},
+                "aero-build-info.txt",
+                "build information",
+            )
+
+    def test_boot_member_metadata_cannot_override_allowed_layouts(self):
+        manifest = {"boot/aero-vmlinuz-release": "0" * 64}
+        for value, expected_error in (
+            ("../../outside", "unsafe"),
+            ("boot/other", "unsupported"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                runtime.SuiteError, expected_error
+            ):
+                runtime.resolve_boot_member(
+                    manifest,
+                    f"kernel_image_member={value}\n",
+                    "kernel_image_member",
+                    "boot/aero-vmlinuz-release",
+                    "kernel image",
+                )
 
     def _checksum_archive(self, members, manifest_data=None):
         archive_path = self.base / "artifact.tar"
@@ -274,9 +759,52 @@ class QemuRuntimeSafetyTests(unittest.TestCase):
             custom_artifact,
             "0" * 64,
             "test-release",
+            ("./boot/aero-vmlinuz-test-release", "./boot/initramfs-aero.img"),
+        )
+        summary_text = summary.read_text()
+        self.assertIn(f"Artifact: {custom_artifact}", summary_text)
+        self.assertIn(
+            "Kernel image member: ./boot/aero-vmlinuz-test-release",
+            summary_text,
+        )
+        self.assertIn("Initramfs member: ./boot/initramfs-aero.img", summary_text)
+
+    def test_stability_fatal_pattern_covers_common_kernel_failures(self):
+        stability_script = (SCRIPTS / "qemu-runtime-tests.sh").read_text()
+        for marker in (
+            "KASAN:",
+            "KCSAN:",
+            "Call Trace:",
+            "general protection fault",
+            "soft lockup",
+            "hard lockup",
+        ):
+            self.assertIn(marker, stability_script)
+
+    def test_summary_does_not_count_skipped_tests_as_passed(self):
+        summary = self.base / "summary-skipped.md"
+        results = {
+            test_id: ("PASS", "completed")
+            for test_id, _ in runtime.TESTS
+        }
+        results["filesystem_xfs_mount"] = ("SKIPPED", "formatter unavailable")
+
+        passed = runtime.write_summary(
+            summary,
+            results,
+            True,
+            0,
+            None,
+            self.base / "aero-kernel-x86_64.tar.gz",
+            "0" * 64,
+            "6.18.65-Aero+",
             [],
         )
-        self.assertIn(f"Artifact: {custom_artifact}", summary.read_text())
+
+        self.assertFalse(passed)
+        summary_text = summary.read_text(encoding="utf-8")
+        self.assertIn("Overall: INCOMPLETE", summary_text)
+        self.assertIn("| XFS mount operation | SKIPPED | formatter unavailable |", summary_text)
 
     def test_cli_summary_records_resolved_custom_artifact_path(self):
         artifact = self.base / "custom-kernel.tar.gz"
@@ -350,7 +878,7 @@ class QemuRuntimeSafetyTests(unittest.TestCase):
     def test_filesystem_cleanup_failure_marks_test_failed(self):
         mounts = self.base / "mounts"
         mounts.write_text(
-            "/dev/vda /mnt/kit-test-ext2 ext2 rw,relatime 0 0\n",
+            "/dev/vda /mnt/aero-test-ext2 ext2 rw,relatime 0 0\n",
             encoding="utf-8",
         )
         fake_umount = self.base / "fake-umount"
@@ -359,7 +887,7 @@ class QemuRuntimeSafetyTests(unittest.TestCase):
 case "$UMOUNT_MODE" in
     fail) exit 1 ;;
     no-op) exit 0 ;;
-    success) : > "$KIT_QEMU_PROC_MOUNTS" ;;
+    success) : > "$AERO_TEST_PROC_MOUNTS" ;;
 esac
 """,
             encoding="utf-8",
@@ -378,16 +906,21 @@ esac
         ):
             with self.subTest(mode=mode):
                 mounts.write_text(
-                    "/dev/vda /mnt/kit-test-ext2 ext2 rw,relatime 0 0\n",
+                    "/dev/vda /mnt/aero-test-ext2 ext2 rw,relatime 0 0\n",
                     encoding="utf-8",
                 )
-                environment = dict(os.environ)
+                environment = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("AERO_QEMU_")
+                }
                 environment.update(
                     {
-                        "KIT_QEMU_RUNTIME_LIBRARY_ONLY": "1",
-                        "KIT_QEMU_PROC_MOUNTS": str(mounts),
-                        "KIT_QEMU_UMOUNT_BIN": str(fake_umount),
-                        "KIT_QEMU_RUNTIME_LOG_DIR": str(logs),
+                        "AERO_QEMU_RUNTIME_LIBRARY_ONLY": "1",
+                        "AERO_QEMU_PROC_MOUNTS": str(mounts),
+                        "AERO_QEMU_UMOUNT_BIN": str(fake_umount),
+                        "AERO_QEMU_RUNTIME_LOG_DIR": str(logs),
+                        "AERO_TEST_PROC_MOUNTS": str(mounts),
                         "UMOUNT_MODE": mode,
                     }
                 )
@@ -414,6 +947,35 @@ esac
                         (logs / "storage_ext2.log").read_text(),
                     )
 
+    def test_runtime_suite_records_failure_and_continues_to_next_test(self):
+        logs = self.base / "isolated-test-logs"
+        environment = dict(os.environ)
+        environment.update(
+            {
+                "AERO_QEMU_RUNTIME_LIBRARY_ONLY": "1",
+                "AERO_QEMU_RUNTIME_LOG_DIR": str(logs),
+            }
+        )
+        command = (
+            '. "$1"; '
+            'failing_test() { echo "failure detail"; return 1; }; '
+            'passing_test() { echo "success detail"; return 0; }; '
+            "run_test cpu_smp failing_test; run_test memory passing_test"
+        )
+        result = subprocess.run(
+            ["sh", "-c", command, "sh", str(SCRIPTS / "qemu-runtime-tests.sh")],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TEST_RESULT|cpu_smp|FAIL|test command returned 1", result.stdout)
+        self.assertIn("TEST_RESULT|memory|PASS|completed", result.stdout)
+        self.assertIn("failure detail", (logs / "cpu_smp.log").read_text())
+        self.assertIn("success detail", (logs / "memory.log").read_text())
+
     def test_cpu_smp_requires_identification_and_two_online_cpus(self):
         test_dir = self.base / "cpu-smp"
         test_dir.mkdir()
@@ -423,13 +985,17 @@ esac
         def run_cpu_test(cpuinfo, online):
             cpuinfo_file.write_text(cpuinfo, encoding="utf-8")
             online_file.write_text(online, encoding="utf-8")
-            environment = dict(os.environ)
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("AERO_QEMU_")
+            }
             environment.update(
                 {
-                    "KIT_QEMU_RUNTIME_LIBRARY_ONLY": "1",
-                    "KIT_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
-                    "KIT_QEMU_CPUINFO_FILE": str(cpuinfo_file),
-                    "KIT_QEMU_CPU_ONLINE_FILE": str(online_file),
+                    "AERO_QEMU_RUNTIME_LIBRARY_ONLY": "1",
+                    "AERO_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
+                    "AERO_QEMU_CPUINFO_FILE": str(cpuinfo_file),
+                    "AERO_QEMU_CPU_ONLINE_FILE": str(online_file),
                 }
             )
             return subprocess.run(
@@ -447,8 +1013,8 @@ esac
             )
 
         two_cpu_info = (
-            "processor : 0\nmodel name : KiT test CPU\n"
-            "processor : 1\nmodel name : KiT test CPU\n"
+            "processor : 0\nmodel name : Aero test CPU\n"
+            "processor : 1\nmodel name : Aero test CPU\n"
         )
         valid = run_cpu_test(two_cpu_info, "0-1\n")
         self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
@@ -507,16 +1073,16 @@ esac
         fake_modprobe = test_dir / "modprobe"
         fake_modprobe.write_text(
             """#!/bin/sh
-printf '%s\\n' "$1" >> "$KIT_QEMU_MODPROBE_LOG"
+printf '%s\\n' "$1" >> "$AERO_QEMU_MODPROBE_LOG"
 case "$1" in
     btrfs)
-        cp "$KIT_QEMU_PROC_MODULES_FILE" "$KIT_QEMU_MODULES_AT_BTRFS_LOAD"
+        cp "$AERO_QEMU_PROC_MODULES_FILE" "$AERO_QEMU_MODULES_AT_BTRFS_LOAD"
         for module in btrfs xor zstd_compress raid6_pq blake2b_generic xxhash_generic crc32c_cryptoapi; do
-            printf '%s 0 0 - Live 0x0\\n' "$module" >> "$KIT_QEMU_PROC_MODULES_FILE"
+            printf '%s 0 0 - Live 0x0\\n' "$module" >> "$AERO_QEMU_PROC_MODULES_FILE"
         done
         ;;
     xfs|f2fs)
-        printf '%s 0 0 - Live 0x0\\n' "$1" >> "$KIT_QEMU_PROC_MODULES_FILE"
+        printf '%s 0 0 - Live 0x0\\n' "$1" >> "$AERO_QEMU_PROC_MODULES_FILE"
         ;;
     *) exit 1 ;;
 esac
@@ -527,25 +1093,29 @@ esac
         fake_rmmod = test_dir / "rmmod"
         fake_rmmod.write_text(
             """#!/bin/sh
-awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PROC_MODULES_FILE.tmp" &&
-    mv "$KIT_QEMU_PROC_MODULES_FILE.tmp" "$KIT_QEMU_PROC_MODULES_FILE"
+awk -v module="$1" '$1 != module' "$AERO_QEMU_PROC_MODULES_FILE" > "$AERO_QEMU_PROC_MODULES_FILE.tmp" &&
+    mv "$AERO_QEMU_PROC_MODULES_FILE.tmp" "$AERO_QEMU_PROC_MODULES_FILE"
 """,
             encoding="utf-8",
         )
         fake_rmmod.chmod(0o755)
-        environment = dict(os.environ)
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("AERO_MODPROBE_")
+        }
         environment.update(
             {
-                "KIT_QEMU_RUNTIME_LIBRARY_ONLY": "1",
-                "KIT_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
-                "KIT_QEMU_PROC_MODULES_FILE": str(modules_file),
-                "KIT_QEMU_MODULES_SOFTDEP_FILE": str(softdep_file),
-                "KIT_QEMU_MODULES_ALIAS_FILE": str(alias_file),
-                "KIT_QEMU_MODULES_BUILTIN_FILE": str(builtin_file),
-                "KIT_QEMU_MODPROBE_BIN": str(fake_modprobe),
-                "KIT_QEMU_RMMOD_BIN": str(fake_rmmod),
-                "KIT_QEMU_MODPROBE_LOG": str(calls),
-                "KIT_QEMU_MODULES_AT_BTRFS_LOAD": str(modules_at_load),
+                "AERO_QEMU_RUNTIME_LIBRARY_ONLY": "1",
+                "AERO_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
+                "AERO_QEMU_PROC_MODULES_FILE": str(modules_file),
+                "AERO_QEMU_MODULES_SOFTDEP_FILE": str(softdep_file),
+                "AERO_QEMU_MODULES_ALIAS_FILE": str(alias_file),
+                "AERO_QEMU_MODULES_BUILTIN_FILE": str(builtin_file),
+                "AERO_QEMU_MODPROBE_BIN": str(fake_modprobe),
+                "AERO_QEMU_RMMOD_BIN": str(fake_rmmod),
+                "AERO_QEMU_MODPROBE_LOG": str(calls),
+                "AERO_QEMU_MODULES_AT_BTRFS_LOAD": str(modules_at_load),
             }
         )
         result = subprocess.run(
@@ -602,7 +1172,7 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
                 calls = test_dir / "modprobe-calls"
                 fake_modprobe = test_dir / "modprobe"
                 fake_modprobe.write_text(
-                    "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$KIT_QEMU_MODPROBE_LOG\"\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$AERO_QEMU_MODPROBE_LOG\"\n",
                     encoding="utf-8",
                 )
                 fake_modprobe.chmod(0o755)
@@ -612,15 +1182,15 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
                 environment = dict(os.environ)
                 environment.update(
                     {
-                        "KIT_QEMU_RUNTIME_LIBRARY_ONLY": "1",
-                        "KIT_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
-                        "KIT_QEMU_PROC_MODULES_FILE": str(modules_file),
-                        "KIT_QEMU_MODULES_SOFTDEP_FILE": str(softdep_file),
-                        "KIT_QEMU_MODULES_ALIAS_FILE": str(alias_file),
-                        "KIT_QEMU_MODULES_BUILTIN_FILE": str(builtin_file),
-                        "KIT_QEMU_MODPROBE_BIN": str(fake_modprobe),
-                        "KIT_QEMU_RMMOD_BIN": str(fake_rmmod),
-                        "KIT_QEMU_MODPROBE_LOG": str(calls),
+                        "AERO_QEMU_RUNTIME_LIBRARY_ONLY": "1",
+                        "AERO_QEMU_RUNTIME_LOG_DIR": str(test_dir / "logs"),
+                        "AERO_QEMU_PROC_MODULES_FILE": str(modules_file),
+                        "AERO_QEMU_MODULES_SOFTDEP_FILE": str(softdep_file),
+                        "AERO_QEMU_MODULES_ALIAS_FILE": str(alias_file),
+                        "AERO_QEMU_MODULES_BUILTIN_FILE": str(builtin_file),
+                        "AERO_QEMU_MODPROBE_BIN": str(fake_modprobe),
+                        "AERO_QEMU_RMMOD_BIN": str(fake_rmmod),
+                        "AERO_QEMU_MODPROBE_LOG": str(calls),
                     }
                 )
                 result = subprocess.run(
@@ -653,7 +1223,7 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         )
         fake_busybox = test_dir / "busybox"
         fake_busybox.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$KIT_MODPROBE_CALL_LOG"\n',
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$AERO_MODPROBE_CALL_LOG"\n',
             encoding="utf-8",
         )
         fake_busybox.chmod(0o755)
@@ -661,9 +1231,11 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         environment = dict(os.environ)
         environment.update(
             {
-                "KIT_MODPROBE_BUSYBOX": str(fake_busybox),
-                "KIT_MODPROBE_MODULES_DIR": str(modules_dir),
-                "KIT_MODPROBE_CALL_LOG": str(calls),
+                "AERO_MODPROBE_BUSYBOX": str(fake_busybox),
+                "AERO_MODPROBE_MODULES_DIR": str(modules_dir),
+                "AERO_MODPROBE_CALL_LOG": str(calls),
+                "AERO_MODPROBE_SOFTDEP_CHAIN": "|parent|",
+                "AERO_MODPROBE_SOFTDEP_DEPTH": "0",
             }
         )
 
@@ -698,7 +1270,7 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         )
         fake_busybox = test_dir / "busybox"
         fake_busybox.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$KIT_MODPROBE_CALL_LOG"\n',
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$AERO_MODPROBE_CALL_LOG"\n',
             encoding="utf-8",
         )
         fake_busybox.chmod(0o755)
@@ -706,9 +1278,9 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         environment = dict(os.environ)
         environment.update(
             {
-                "KIT_MODPROBE_BUSYBOX": str(fake_busybox),
-                "KIT_MODPROBE_MODULES_DIR": str(modules_dir),
-                "KIT_MODPROBE_CALL_LOG": str(calls),
+                "AERO_MODPROBE_BUSYBOX": str(fake_busybox),
+                "AERO_MODPROBE_MODULES_DIR": str(modules_dir),
+                "AERO_MODPROBE_CALL_LOG": str(calls),
             }
         )
 
@@ -724,7 +1296,7 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         self.assertIn("invalid softdep module name", result.stderr)
         self.assertFalse(calls.exists())
 
-    def test_initramfs_modprobe_accepts_legacy_and_colon_softdep_names(self):
+    def test_initramfs_modprobe_supports_untagged_linux_softdep_entries(self):
         test_dir = self.base / "modprobe-compatible-softdeps"
         modules_dir = test_dir / "modules"
         modules_dir.mkdir(parents=True)
@@ -735,17 +1307,21 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         )
         fake_busybox = test_dir / "busybox"
         fake_busybox.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$KIT_MODPROBE_CALL_LOG"\n',
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$AERO_MODPROBE_CALL_LOG"\n',
             encoding="utf-8",
         )
         fake_busybox.chmod(0o755)
         calls = test_dir / "calls"
-        environment = dict(os.environ)
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("AERO_MODPROBE_")
+        }
         environment.update(
             {
-                "KIT_MODPROBE_BUSYBOX": str(fake_busybox),
-                "KIT_MODPROBE_MODULES_DIR": str(modules_dir),
-                "KIT_MODPROBE_CALL_LOG": str(calls),
+                "AERO_MODPROBE_BUSYBOX": str(fake_busybox),
+                "AERO_MODPROBE_MODULES_DIR": str(modules_dir),
+                "AERO_MODPROBE_CALL_LOG": str(calls),
             }
         )
 
@@ -781,7 +1357,7 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         )
         fake_busybox = test_dir / "busybox"
         fake_busybox.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$KIT_MODPROBE_CALL_LOG"\n',
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$AERO_MODPROBE_CALL_LOG"\n',
             encoding="utf-8",
         )
         fake_busybox.chmod(0o755)
@@ -789,9 +1365,9 @@ awk -v module="$1" '$1 != module' "$KIT_QEMU_PROC_MODULES_FILE" > "$KIT_QEMU_PRO
         environment = dict(os.environ)
         environment.update(
             {
-                "KIT_MODPROBE_BUSYBOX": str(fake_busybox),
-                "KIT_MODPROBE_MODULES_DIR": str(modules_dir),
-                "KIT_MODPROBE_CALL_LOG": str(calls),
+                "AERO_MODPROBE_BUSYBOX": str(fake_busybox),
+                "AERO_MODPROBE_MODULES_DIR": str(modules_dir),
+                "AERO_MODPROBE_CALL_LOG": str(calls),
             }
         )
 

@@ -1,4 +1,4 @@
-name: BusyBox HTTPS Safety Regression
+name: AeroOS BusyBox HTTPS Safety Regression
 
 on:
   push:
@@ -24,17 +24,21 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 jobs:
-  build-and-test:
-    name: Build BusyBox 1.37.0 and test HTTPS policy
+  aero-busybox-tests:
+    name: Build AeroOS BusyBox 1.37.0 and test HTTPS policy
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
-      BUSYBOX_VERSION: 1.37.0
-      BUSYBOX_SHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+      AERO_BUSYBOX_VERSION: 1.37.0
+      AERO_BUSYBOX_SHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
 
     steps:
-      - name: Checkout KiT
+      - name: Checkout AeroOS source
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
@@ -49,7 +53,7 @@ jobs:
             patch \
             python3
 
-      - name: Test BusyBox build configuration
+      - name: Test AeroOS BusyBox build configuration
         run: |
           python3 -m unittest discover -s tests -p 'test_busybox_build.py' -v
 
@@ -57,13 +61,13 @@ jobs:
         run: |
           dpkg-query -W -f='${binary:Package}=${Version}\n' \
             build-essential binutils bzip2 libc6-dev patch python3 \
-            | LC_ALL=C sort > "$RUNNER_TEMP/busybox-build-dependencies.txt"
+            | LC_ALL=C sort > "$RUNNER_TEMP/aero-build-busybox-dependencies.txt"
           {
             gcc --version | head -n 1
             make --version | head -n 1
             patch --version | head -n 1
             python3 --version
-          } > "$RUNNER_TEMP/busybox-toolchain.txt"
+          } > "$RUNNER_TEMP/aero-build-busybox-toolchain.txt"
 
       - name: Verify static libc dependencies
         run: |
@@ -79,32 +83,32 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/busybox"
           curl --fail --location --silent --show-error \
-            "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" \
+            "https://busybox.net/downloads/busybox-${AERO_BUSYBOX_VERSION}.tar.bz2" \
             --output "$RUNNER_TEMP/busybox.tar.bz2"
-          echo "${BUSYBOX_SHA256}  $RUNNER_TEMP/busybox.tar.bz2" \
+          echo "${AERO_BUSYBOX_SHA256}  $RUNNER_TEMP/busybox.tar.bz2" \
             | sha256sum --check
           tar -xjf "$RUNNER_TEMP/busybox.tar.bz2" \
             --strip-components=1 -C "$RUNNER_TEMP/busybox"
 
-      - name: Apply KiT BusyBox patches and configuration
+      - name: Apply Aero BusyBox patches and configuration
         run: |
           patch --directory="$RUNNER_TEMP/busybox" -p1 \
             < busybox/patches/0001-tls-use-bounded-key-block-and-safe-wget-timeout.patch
           scripts/configure-busybox.sh \
             "$RUNNER_TEMP/busybox" \
-            "configs/busybox-${BUSYBOX_VERSION}.config"
+            "configs/busybox-${AERO_BUSYBOX_VERSION}.config"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
             --exclude=.git -cf - -C "$RUNNER_TEMP/busybox" . \
-            | gzip -n > "$RUNNER_TEMP/busybox-patched-source.tar.gz"
+            | gzip -n > "$RUNNER_TEMP/aero-busybox-patched-source.tar.gz"
 
       - name: Verify actual BusyBox Kconfig resolution
         env:
-          KIT_BUSYBOX_SOURCE_DIR: ${{ runner.temp }}/busybox
+          AERO_BUSYBOX_SOURCE_DIR: ${{ runner.temp }}/busybox
         run: |
           python3 -m unittest discover \
             -s tests -p 'test_busybox_build.py' -v
 
-      - name: Build statically linked BusyBox without HTTPS
+      - name: Build static AeroOS BusyBox without HTTPS
         run: |
           make -C "$RUNNER_TEMP/busybox" -j2
           test -x "$RUNNER_TEMP/busybox/busybox"
@@ -115,7 +119,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run HTTP and fail-closed HTTPS regression tests
+      - name: Run AeroOS HTTP and fail-closed HTTPS regression tests
         run: |
           python3 tests/https/test_busybox_https_policy.py \
             --busybox "$RUNNER_TEMP/busybox/busybox"
@@ -123,7 +127,7 @@ jobs:
       - name: Generate BusyBox SHA-256 checksum
         run: |
           cd "$RUNNER_TEMP/busybox"
-          sha256sum busybox > busybox.sha256
+          sha256sum busybox > aero-busybox.sha256
 
       - name: Generate compliance bundle
         run: |
@@ -131,20 +135,20 @@ jobs:
             --project-root "$GITHUB_WORKSPACE" \
             --output-dir "$RUNNER_TEMP/busybox/compliance" \
             --profile busybox \
-            --busybox-source-archive "$RUNNER_TEMP/busybox-patched-source.tar.gz" \
+            --busybox-source-archive "$RUNNER_TEMP/aero-busybox-patched-source.tar.gz" \
             --busybox-upstream-archive "$RUNNER_TEMP/busybox.tar.bz2" \
-            --busybox-version "$BUSYBOX_VERSION" \
-            --busybox-upstream-sha256 "$BUSYBOX_SHA256"
+            --busybox-version "$AERO_BUSYBOX_VERSION" \
+            --busybox-upstream-sha256 "$AERO_BUSYBOX_SHA256"
 
-      - name: Upload static BusyBox artifact
+      - name: Upload AeroOS static BusyBox artifact
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kit-busybox-1.37.0-static
+          name: aero-busybox-1.37.0-static
           path: |
             ${{ runner.temp }}/busybox/busybox
-            ${{ runner.temp }}/busybox/busybox.sha256
+            ${{ runner.temp }}/busybox/aero-busybox.sha256
             ${{ runner.temp }}/busybox/compliance/**
-            ${{ runner.temp }}/busybox-build-dependencies.txt
-            ${{ runner.temp }}/busybox-toolchain.txt
+            ${{ runner.temp }}/aero-build-busybox-dependencies.txt
+            ${{ runner.temp }}/aero-build-busybox-toolchain.txt
           retention-days: 14

@@ -8,11 +8,13 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
@@ -66,8 +68,39 @@ def ensure_blocked_assets_absent(project_root: Path) -> None:
             )
 
 
+def resolve_project_external_destination(project_root: Path, destination: Path) -> Path:
+    project = project_root.resolve(strict=True)
+    lexical = Path(os.path.abspath(destination))
+    if lexical == project or project in lexical.parents:
+        raise ValueError(
+            f"refusing compliance destination inside the repository worktree: {destination}"
+        )
+    resolved = destination.resolve(strict=False)
+    if resolved == project or project in resolved.parents:
+        raise ValueError(
+            f"refusing compliance destination inside the repository worktree: {destination}"
+        )
+    return resolved
+
+
 def project_source_bundle(project_root: Path, destination: Path) -> tuple[str, int]:
+    if destination.is_symlink():
+        raise FileExistsError(
+            f"refusing to overwrite existing source bundle symlink: {destination}"
+        )
+    destination = resolve_project_external_destination(project_root, destination)
     commit = git_output(project_root, "rev-parse", "HEAD")
+    status_before = git_output(
+        project_root, "status", "--porcelain", "--untracked-files=all"
+    )
+    if status_before:
+        raise ValueError(
+            "refusing to build a compliance source bundle from a dirty worktree"
+        )
+    if destination.exists():
+        raise FileExistsError(
+            f"refusing to overwrite existing source bundle: {destination}"
+        )
     archive = subprocess.run(
         ["git", "-C", str(project_root), "archive", "--format=tar", "HEAD"],
         capture_output=True,
@@ -89,23 +122,56 @@ def project_source_bundle(project_root: Path, destination: Path) -> tuple[str, i
                 f"unverified rootfs assets are present in the committed source: {paths}"
             )
 
+        status_before_publish = git_output(
+            project_root, "status", "--porcelain", "--untracked-files=all"
+        )
+        commit_before_publish = git_output(project_root, "rev-parse", "HEAD")
+        if status_before_publish:
+            raise ValueError(
+                "refusing to build a compliance source bundle from a dirty worktree"
+            )
+        if commit_before_publish != commit:
+            raise ValueError(
+                "worktree HEAD changed while preparing the compliance source bundle"
+            )
+
         destination.parent.mkdir(parents=True, exist_ok=True)
-        excluded = 0
-        with tarfile.open(destination, mode="w") as output_tar:
-            for member in members:
-                relative_path = PurePosixPath(member.name)
-                if (
-                    relative_path.is_absolute()
-                    or ".." in relative_path.parts
-                    or relative_path == BLOCKED_MODULE_PREFIX
-                    or BLOCKED_MODULE_PREFIX in relative_path.parents
-                    or PurePosixPath("kernel/source/linux") == relative_path
-                    or PurePosixPath("kernel/source/linux") in relative_path.parents
-                ):
-                    excluded += 1
-                    continue
-                fileobj = source_tar.extractfile(member) if member.isfile() else None
-                output_tar.addfile(member, fileobj)
+        resolve_project_external_destination(project_root, destination.parent)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(
+                f"refusing to overwrite existing source bundle: {destination}"
+            )
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+        )
+        os.close(fd)
+        temporary = Path(temporary_name)
+        try:
+            excluded = 0
+            with tarfile.open(temporary, mode="w") as output_tar:
+                for member in members:
+                    relative_path = PurePosixPath(member.name)
+                    if (
+                        relative_path.is_absolute()
+                        or ".." in relative_path.parts
+                        or relative_path == BLOCKED_MODULE_PREFIX
+                        or BLOCKED_MODULE_PREFIX in relative_path.parents
+                        or PurePosixPath("kernel/source/linux") == relative_path
+                        or PurePosixPath("kernel/source/linux") in relative_path.parents
+                    ):
+                        excluded += 1
+                        continue
+                    fileobj = source_tar.extractfile(member) if member.isfile() else None
+                    output_tar.addfile(member, fileobj)
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(
+                    f"refusing to overwrite existing source bundle: {destination}"
+                )
+            os.link(temporary, destination)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+        temporary.unlink(missing_ok=True)
 
     return commit, excluded
 
@@ -261,14 +327,22 @@ def static_runtime_components(licenses_dir: Path) -> list[dict[str, str]]:
     return components
 
 
-def kernel_source_metadata(kernel_source: Path) -> tuple[str, str]:
+def kernel_source_metadata(
+    kernel_source: Path,
+    kernel_build_dir: Path | None = None,
+) -> tuple[str, str]:
     commit = git_output(kernel_source, "rev-parse", "HEAD")
-    release_file = kernel_source / "include/config/kernel.release"
+    build_dir = kernel_build_dir or kernel_source
+    release_file = build_dir / "include/config/kernel.release"
     if release_file.is_file():
         release = release_file.read_text(encoding="utf-8").strip()
     else:
+        command = ["make", "-s", "-C", str(kernel_source)]
+        if build_dir != kernel_source:
+            command.extend(["O=" + str(build_dir)])
+        command.append("kernelrelease")
         result = subprocess.run(
-            ["make", "-s", "-C", str(kernel_source), "kernelrelease"],
+            command,
             capture_output=True,
             text=True,
             check=False,
@@ -281,7 +355,7 @@ def kernel_source_metadata(kernel_source: Path) -> tuple[str, str]:
     return commit, release
 
 
-def generate(
+def _generate(
     project_root: Path,
     output_dir: Path,
     profile: str,
@@ -290,10 +364,21 @@ def generate(
     busybox_version: str,
     busybox_upstream_sha256: str,
     kernel_source: Path | None = None,
+    kernel_build_dir: Path | None = None,
     grub_packages: tuple[str, ...] = (),
     include_static_runtime: bool = False,
 ) -> list[dict[str, str]]:
     ensure_blocked_assets_absent(project_root)
+    output_dir = resolve_project_external_destination(project_root, output_dir)
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise FileExistsError(
+                f"refusing to overwrite existing output file: {output_dir}"
+            )
+        if any(output_dir.iterdir()):
+            raise FileExistsError(
+                f"refusing to overwrite existing nonempty output directory: {output_dir}"
+            )
     if not re.fullmatch(r"[0-9a-fA-F]{64}", busybox_upstream_sha256):
         raise ValueError("BusyBox upstream source SHA-256 must be 64 hexadecimal characters")
     if profile == "kernel" and (kernel_source is None or not grub_packages):
@@ -308,19 +393,20 @@ def generate(
             "BusyBox upstream source archive SHA-256 does not match the recorded hash"
         )
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    project_commit = git_output(project_root, "rev-parse", "HEAD")
     licenses_dir = output_dir / "licenses"
     source_dir = output_dir / "corresponding-source"
-    copy_required(
-        project_root / "LICENSE", licenses_dir / "KiT-GPL-2.0.txt"
-    )
-    root_license = "licenses/KiT-GPL-2.0.txt"
-    project_commit = git_output(project_root, "rev-parse", "HEAD")
-    kit_source_path = source_dir / f"kit-source-{project_commit}.tar"
+    aero_source_path = source_dir / f"aero-source-{project_commit}.tar"
     project_commit, excluded_count = project_source_bundle(
-        project_root, kit_source_path
+        project_root, aero_source_path
     )
-    kit_source_hash = sha256_file(kit_source_path)
+
+    licenses_dir.mkdir(parents=True, exist_ok=True)
+    copy_required(
+        project_root / "LICENSE", licenses_dir / "aeroos-gpl-2.0.txt"
+    )
+    root_license = "licenses/aeroos-gpl-2.0.txt"
+    aero_source_hash = sha256_file(aero_source_path)
 
     busybox_archive_name = f"busybox-{busybox_version}-patched-source.tar.gz"
     busybox_archive_path = source_dir / busybox_archive_name
@@ -333,14 +419,14 @@ def generate(
 
     components: list[dict[str, str]] = [
         {
-            "component": "KiT-KERNEL original repository files",
+            "component": "Aero Kernel-authored repository files",
             "version": project_commit,
             "source_revision": project_commit,
             "license": "GPL-2.0",
             "license_texts": root_license,
-            "copyright_notices": "Notices retained in corresponding-source/kit-source archive",
-            "source_reference": f"KiT repository commit {project_commit}",
-            "source_delivery": f"corresponding-source/kit-source-{project_commit}.tar; SHA-256 {kit_source_hash}; excludes Linux gitlink contents and rootfs modules",
+            "copyright_notices": "Notices retained in corresponding-source/aero-source archive",
+            "source_reference": f"Aero Kernel repository commit {project_commit}",
+            "source_delivery": f"corresponding-source/aero-source-{project_commit}.tar; SHA-256 {aero_source_hash}; excludes Linux gitlink contents and rootfs modules",
             "distribution_status": "SOURCE_BUNDLE_INCLUDED",
             "notes": f"The source bundle omitted {excluded_count} Linux gitlink/module archive entries; unresolved assets are rejected if present.",
         },
@@ -412,7 +498,11 @@ def generate(
         if kernel_source is None:
             raise ValueError("kernel source path is required for kernel profile")
         kernel_source = kernel_source.resolve(strict=True)
-        kernel_commit, kernel_release = kernel_source_metadata(kernel_source)
+        if kernel_build_dir is not None:
+            kernel_build_dir = kernel_build_dir.resolve(strict=True)
+        kernel_commit, kernel_release = kernel_source_metadata(
+            kernel_source, kernel_build_dir
+        )
         parent_pin = git_output(
             project_root, "ls-tree", "HEAD", "kernel/source/linux"
         ).split()
@@ -439,7 +529,7 @@ def generate(
                 "license_texts": "licenses/linux/COPYING; licenses/linux/LICENSES/",
                 "copyright_notices": "Per-file SPDX/copyright notices retained by exact upstream source revision",
                 "source_reference": f"https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id={kernel_commit}",
-                "source_delivery": f"Exact source commit {kernel_commit} is identified by the submodule and retrieval reference; KiT source/config/scripts are in the included KiT source archive. Linux source is not bundled. Confirm that this route is sufficient for the intended distribution and artifact retention period.",
+                "source_delivery": f"Exact source commit {kernel_commit} is identified by the submodule and retrieval reference; Aero Kernel source/config/scripts are in the included AeroOS source archive. Linux source is not bundled. Confirm that this route is sufficient for the intended distribution and artifact retention period.",
                 "distribution_status": "SOURCE_REFERENCE_RECORDED_REVIEW_REQUIRED",
                 "notes": "The license inventory is mixed; COPYING and the complete LICENSES tree are included, but file-specific source headers remain controlling.",
             }
@@ -466,17 +556,17 @@ def generate(
                     ),
                     "source_delivery": "Exact Ubuntu source package/version reference recorded; source package not bundled. Verify the source retrieval route remains available alongside the binary.",
                     "distribution_status": "SOURCE_REFERENCE_RECORDED_REVIEW_REQUIRED",
-                    "notes": "GRUB is a separate GPLv3-or-later component; package-specific file licenses and notices are not replaced by KiT's GPL-2.0 license.",
+                    "notes": "GRUB is a separate GPLv3-or-later component; package-specific file licenses and notices are not replaced by AeroOS's GPL-2.0 license.",
                 }
             )
         components.extend(grub_rows)
 
     notes = [
         "Generated compliance output; not legal clearance.",
-        f"Profile: {profile}. KiT commit: {project_commit}.",
-        f"KiT corresponding-source archive: corresponding-source/kit-source-{project_commit}.tar (SHA-256 {kit_source_hash}).",
+        f"Profile: {profile}. Aero Kernel commit: {project_commit}.",
+        f"AeroOS corresponding-source archive: corresponding-source/aero-source-{project_commit}.tar (SHA-256 {aero_source_hash}).",
         f"BusyBox patched corresponding-source archive: corresponding-source/{busybox_archive_name}.",
-        "The KiT source archive and initramfs staging reject either unresolved rootfs asset if reintroduced.",
+        "The AeroOS source archive and initramfs staging reject either unresolved rootfs asset if reintroduced.",
         "Linux source is referenced by its exact submodule commit but not bundled; legal sufficiency and durable access must be verified for each distribution.",
         "GRUB source package revisions and copyright files are recorded; GRUB source is referenced, not bundled.",
         "The unverified Mbed TLS binary and CA bundle are absent; staging and compliance generation reject reintroduction.",
@@ -485,7 +575,7 @@ def generate(
     (output_dir / "EXCLUDED-FROM-SOURCE.txt").write_text(
         "rootfs/bin/mbedtls-test-musl — removed; Mbed TLS source/version/license/build recipe unknown; reintroduction is rejected.\n"
         "rootfs/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem — removed; source/version/license/generation process unknown; reintroduction is rejected.\n"
-        "rootfs/lib/modules/** — unverified module content is never included in the KiT source bundle.\n"
+        "rootfs/lib/modules/** — unverified module content is never included in the Aero Kernel source bundle.\n"
         "kernel/source/linux/** — submodule source is identified by its exact commit and separately referenced.\n",
         encoding="utf-8",
     )
@@ -494,6 +584,69 @@ def generate(
     )
     write_inventory(output_dir, components)
     return components
+
+
+def generate(
+    project_root: Path,
+    output_dir: Path,
+    profile: str,
+    busybox_source_archive: Path,
+    busybox_upstream_archive: Path,
+    busybox_version: str,
+    busybox_upstream_sha256: str,
+    kernel_source: Path | None = None,
+    kernel_build_dir: Path | None = None,
+    grub_packages: tuple[str, ...] = (),
+    include_static_runtime: bool = False,
+) -> list[dict[str, str]]:
+    # Build fully outside the final destination, then publish once if supported.
+    # os.rename and the preceding existence check cannot eliminate a concurrent
+    # filesystem creator race; callers should treat publication as a privileged,
+    # externally serialized operation.
+    final_output = resolve_project_external_destination(project_root, output_dir)
+    if final_output.exists() or final_output.is_symlink():
+        if final_output.is_file() or final_output.is_symlink():
+            raise FileExistsError(
+                f"refusing to overwrite existing output file: {final_output}"
+            )
+        if any(final_output.iterdir()):
+            raise FileExistsError(
+                f"refusing to overwrite existing nonempty output directory: {final_output}"
+            )
+        raise FileExistsError(
+            f"refusing to overwrite existing output directory: {final_output}"
+        )
+
+    final_output.parent.mkdir(parents=True, exist_ok=True)
+    staging_output = Path(
+        tempfile.mkdtemp(
+            prefix=f".{final_output.name}.compliance-aero.",
+            dir=final_output.parent,
+        )
+    )
+    try:
+        components = _generate(
+            project_root=project_root,
+            output_dir=staging_output,
+            profile=profile,
+            busybox_source_archive=busybox_source_archive,
+            busybox_upstream_archive=busybox_upstream_archive,
+            busybox_version=busybox_version,
+            busybox_upstream_sha256=busybox_upstream_sha256,
+            kernel_source=kernel_source,
+            kernel_build_dir=kernel_build_dir,
+            grub_packages=grub_packages,
+            include_static_runtime=include_static_runtime,
+        )
+        if final_output.exists() or final_output.is_symlink():
+            raise FileExistsError(
+                f"refusing to overwrite output that appeared during generation: {final_output}"
+            )
+        os.rename(staging_output, final_output)
+        return components
+    except Exception:
+        shutil.rmtree(staging_output, ignore_errors=True)
+        raise
 
 
 def write_inventory(output_dir: Path, components: list[dict[str, str]]) -> None:
@@ -520,6 +673,7 @@ def main() -> int:
     parser.add_argument("--busybox-version", required=True)
     parser.add_argument("--busybox-upstream-sha256", required=True)
     parser.add_argument("--kernel-source", type=Path)
+    parser.add_argument("--kernel-build-dir", type=Path)
     parser.add_argument("--grub-package", action="append", default=[])
     args = parser.parse_args()
 
@@ -533,6 +687,7 @@ def main() -> int:
             busybox_version=args.busybox_version,
             busybox_upstream_sha256=args.busybox_upstream_sha256,
             kernel_source=args.kernel_source,
+            kernel_build_dir=args.kernel_build_dir,
             grub_packages=tuple(args.grub_package),
             include_static_runtime=True,
         )

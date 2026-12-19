@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create and validate deterministic KiT artifact manifests and archives."""
+"""Create and validate deterministic Aero Kernel artifact manifests and archives."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ import tempfile
 def normalize_archive_path(value: str, *, allow_root: bool = False) -> str:
     if not value or "\0" in value or "\\" in value or value.startswith("/"):
         raise ValueError(f"unsafe archive path: {value!r}")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"unsafe control character in archive path: {value!r}")
     if value.startswith("./"):
         value = value[2:]
     if value.endswith("/"):
@@ -39,6 +41,10 @@ def parse_checksum_manifest(data: bytes) -> dict[str, str]:
             raise ValueError(f"malformed SHA256SUMS entry on line {line_number}")
         digest, raw_path = match.groups()
         path = normalize_archive_path(raw_path)
+        if raw_path not in (path, f"./{path}"):
+            raise ValueError(
+                f"non-normalized SHA256SUMS path on line {line_number}: {raw_path}"
+            )
         if path == "SHA256SUMS":
             raise ValueError("SHA256SUMS must not contain a checksum for itself")
         if path in result:
@@ -75,6 +81,9 @@ def _regular_files(root: Path) -> list[Path]:
 
 def write_checksum_manifest(root: Path) -> Path:
     root = root.resolve(strict=True)
+    manifest = root / "SHA256SUMS"
+    if manifest.exists() or manifest.is_symlink():
+        raise FileExistsError(f"refusing to overwrite existing checksum manifest: {manifest}")
     lines: list[str] = []
     for path in _regular_files(root):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -106,13 +115,8 @@ def verify_checksum_manifest(root: Path) -> dict[str, str]:
     return manifest
 
 
-def validate_tar_members(
-    archive: tarfile.TarFile,
-    *,
-    allow_legacy_build_symlink: bool = False,
-) -> tuple[dict[str, tarfile.TarInfo], list[str]]:
+def validate_tar_members(archive: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     members: dict[str, tarfile.TarInfo] = {}
-    legacy_links: list[str] = []
     for member in archive.getmembers():
         relative = normalize_archive_path(member.name, allow_root=member.isdir())
         if not relative:
@@ -123,19 +127,6 @@ def validate_tar_members(
             raise ValueError(f"duplicate artifact archive path: {relative}")
         if member.isfile() or member.isdir():
             members[relative] = member
-            continue
-        parts = relative.split("/")
-        is_legacy_build_link = (
-            allow_legacy_build_symlink
-            and member.issym()
-            and len(parts) == 3
-            and parts[0] == "modules"
-            and parts[2] == "build"
-            and member.linkname.startswith("/")
-        )
-        if is_legacy_build_link:
-            members[relative] = member
-            legacy_links.append(relative)
             continue
         raise ValueError(f"unsupported or unsafe artifact member type: {relative}")
 
@@ -151,7 +142,7 @@ def validate_tar_members(
                 parent_member is not None and not parent_member.isdir()
             ):
                 raise ValueError(f"artifact member is nested beneath a non-directory: {path}")
-    return members, legacy_links
+    return members
 
 
 def write_deterministic_archive(root: Path, destination: Path) -> None:
@@ -159,7 +150,20 @@ def write_deterministic_archive(root: Path, destination: Path) -> None:
     manifest = verify_checksum_manifest(root)
     if not manifest:
         raise ValueError("refusing to package an empty artifact")
+    lexical_destination = destination.absolute()
+    if lexical_destination.is_symlink():
+        raise FileExistsError(
+            f"refusing to overwrite existing archive symlink: {lexical_destination}"
+        )
     destination = destination.resolve()
+    if destination.is_symlink():
+        raise FileExistsError(f"refusing to overwrite existing archive symlink: {destination}")
+    try:
+        destination.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("archive destination must be outside the artifact root")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"refusing to overwrite existing archive: {destination}")
@@ -217,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "manifest":
             path = write_checksum_manifest(args.artifact_directory)
-            print(f"Wrote checksum manifest: {path}")
+            print(f"AeroOS checksum manifest ready: {path}")
         else:
             write_deterministic_archive(args.artifact_directory, args.output_archive)
             print(f"Wrote deterministic artifact archive: {args.output_archive}")

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-BUSYBOX_BIN="${KIT_MODPROBE_BUSYBOX:-/bin/busybox}"
+BUSYBOX_BIN="${AERO_MODPROBE_BUSYBOX:-/bin/busybox}"
 module=
 for argument do
     case "$argument" in
@@ -30,13 +30,13 @@ if [ -z "$module" ]; then
 fi
 
 # Avoid recursive softdep cycles and bound the depth for malformed metadata.
-softdep_chain="${KIT_MODPROBE_SOFTDEP_CHAIN:-|}"
+softdep_chain="${AERO_MODPROBE_SOFTDEP_CHAIN:-|}"
 case "$softdep_chain" in
     *"|$module|"*)
         exec "$BUSYBOX_BIN" modprobe "$@"
         ;;
 esac
-softdep_depth="${KIT_MODPROBE_SOFTDEP_DEPTH:-0}"
+softdep_depth="${AERO_MODPROBE_SOFTDEP_DEPTH:-0}"
 case "$softdep_depth" in
     ''|*[!0-9]*)
         echo "modprobe: invalid softdep recursion depth" >&2
@@ -47,12 +47,12 @@ if [ "${#softdep_depth}" -gt 2 ] || [ "$softdep_depth" -ge 32 ]; then
     echo "modprobe: softdep recursion limit exceeded" >&2
     exit 1
 fi
-KIT_MODPROBE_SOFTDEP_CHAIN="${softdep_chain}${module}|"
-KIT_MODPROBE_SOFTDEP_DEPTH=$((softdep_depth + 1))
-export KIT_MODPROBE_SOFTDEP_CHAIN
-export KIT_MODPROBE_SOFTDEP_DEPTH
+AERO_MODPROBE_SOFTDEP_CHAIN="${softdep_chain}${module}|"
+AERO_MODPROBE_SOFTDEP_DEPTH=$((softdep_depth + 1))
+export AERO_MODPROBE_SOFTDEP_CHAIN
+export AERO_MODPROBE_SOFTDEP_DEPTH
 
-modules_dir="${KIT_MODPROBE_MODULES_DIR:-/lib/modules/$(uname -r)}"
+modules_dir="${AERO_MODPROBE_MODULES_DIR:-/lib/modules/$(uname -r)}"
 softdep_file="$modules_dir/modules.softdep"
 if [ ! -e "$softdep_file" ]; then
     exec "$BUSYBOX_BIN" modprobe "$@"

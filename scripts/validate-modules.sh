@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+for tool in make python3 tee sha256sum wc find sort git modinfo; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: required tool not found: $tool" >&2
+        exit 1
+    fi
+done
+
 KERNEL_DIR="${1:?kernel source directory is required}"
 STAGING_DIR="${2:?module staging directory is required}"
 ARTIFACT_DIR="${3:?artifact directory is required}"
+KERNEL_BUILD_DIR="${AERO_KERNEL_BUILD_DIR:-$KERNEL_DIR}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-KERNEL_RELEASE="$(make -s -C "$KERNEL_DIR" kernelrelease)"
+if [[ "$KERNEL_BUILD_DIR" == "$KERNEL_DIR" ]]; then
+    KERNEL_RELEASE="$(make -s -C "$KERNEL_DIR" kernelrelease)"
+else
+    KERNEL_RELEASE="$(make -s -C "$KERNEL_DIR" O="$KERNEL_BUILD_DIR" kernelrelease)"
+fi
 MODULE_DIR="$STAGING_DIR/lib/modules/$KERNEL_RELEASE"
 MODULE_ROOT="$STAGING_DIR/lib/modules"
 
@@ -15,8 +27,8 @@ if [[ ! -d "$MODULE_DIR" ]]; then
     exit 1
 fi
 
-if [[ ! -f "$KERNEL_DIR/.config" ]]; then
-    echo "ERROR: kernel configuration missing: $KERNEL_DIR/.config" >&2
+if [[ ! -f "$KERNEL_BUILD_DIR/.config" ]]; then
+    echo "ERROR: kernel configuration missing: $KERNEL_BUILD_DIR/.config" >&2
     exit 1
 fi
 
@@ -39,9 +51,9 @@ done
 
 python3 "$SCRIPT_DIR/validate_module_dependencies.py" \
     "$MODULE_DIR" "$KERNEL_RELEASE" 2>&1 \
-    | tee "$ARTIFACT_DIR/module-dependency-validation.txt"
+    | tee "$ARTIFACT_DIR/aero-build-module-dependency-validation.txt"
 
-MODULE_INVENTORY="$ARTIFACT_DIR/module-inventory.txt"
+MODULE_INVENTORY="$ARTIFACT_DIR/aero-build-module-inventory.txt"
 find "$MODULE_DIR" -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) \
     -print0 \
     | sort -z \
@@ -50,22 +62,23 @@ find "$MODULE_DIR" -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz'
         printf '%s %s\n' "$sha" "${module#"$STAGING_DIR"/}"
     done > "$MODULE_INVENTORY"
 
-FIRMWARE_INVENTORY="$ARTIFACT_DIR/firmware-required.json"
+FIRMWARE_INVENTORY="$ARTIFACT_DIR/aero-build-firmware-required.json"
 python3 "$SCRIPT_DIR/generate_firmware_inventory.py" \
     "$MODULE_DIR" "$FIRMWARE_INVENTORY" \
     --firmware-root "$STAGING_DIR/lib/firmware"
 
-printf 'kernel_release=%s\n' "$KERNEL_RELEASE" > "$ARTIFACT_DIR/module-validation.txt"
+MODULE_VALIDATION="$ARTIFACT_DIR/aero-build-module-validation.txt"
+printf 'kernel_release=%s\n' "$KERNEL_RELEASE" > "$MODULE_VALIDATION"
 printf 'kernel_source_commit=%s\n' \
     "$(git -C "$KERNEL_DIR" rev-parse HEAD)" \
-    >> "$ARTIFACT_DIR/module-validation.txt"
+    >> "$MODULE_VALIDATION"
 printf 'kernel_config_sha256=%s\n' \
-    "$(sha256sum "$KERNEL_DIR/.config" | awk '{print $1}')" \
-    >> "$ARTIFACT_DIR/module-validation.txt"
-printf 'module_count=%s\n' "$(wc -l < "$MODULE_INVENTORY")" >> "$ARTIFACT_DIR/module-validation.txt"
+    "$(sha256sum "$KERNEL_BUILD_DIR/.config" | awk '{print $1}')" \
+    >> "$MODULE_VALIDATION"
+printf 'module_count=%s\n' "$(wc -l < "$MODULE_INVENTORY")" >> "$MODULE_VALIDATION"
 FIRMWARE_COUNT="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1], encoding="utf-8"))["firmware"]))' "$FIRMWARE_INVENTORY")"
-printf 'firmware_reference_count=%s\n' "$FIRMWARE_COUNT" >> "$ARTIFACT_DIR/module-validation.txt"
-printf 'module_directory=%s\n' "${MODULE_DIR#"$STAGING_DIR"/}" >> "$ARTIFACT_DIR/module-validation.txt"
+printf 'firmware_reference_count=%s\n' "$FIRMWARE_COUNT" >> "$MODULE_VALIDATION"
+printf 'module_directory=%s\n' "${MODULE_DIR#"$STAGING_DIR"/}" >> "$MODULE_VALIDATION"
 
 printf 'Validated %s modules; inventoried %s unique firmware paths.\n' \
     "$(wc -l < "$MODULE_INVENTORY")" "$FIRMWARE_COUNT"

@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+for tool in make cp mktemp python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: required tool not found: $tool" >&2
+        exit 1
+    fi
+done
+
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KERNEL_DIR="${1:-$PROJECT_DIR/kernel/source/linux}"
-DEFCONFIG="$PROJECT_DIR/kernel/config/kit_defconfig"
+DEFCONFIG="$PROJECT_DIR/kernel/config/aero_defconfig"
 
 if [[ ! -f "$DEFCONFIG" || ! -f "$KERNEL_DIR/Makefile" ]]; then
-    echo "ERROR: missing KiT defconfig or Linux source Makefile" >&2
+    echo "ERROR: missing Aero defconfig or Linux source Makefile" >&2
     exit 1
 fi
 
-TMP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kit-kconfig.XXXXXX")"
+TMP_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aero-kconfig.XXXXXX")"
 cleanup() {
     status=$?
     trap - EXIT
@@ -50,6 +57,15 @@ source = read_defconfig(source_path)
 generated = read_defconfig(generated_path)
 errors = []
 
+for name, expected in (
+    ("CONFIG_LOCALVERSION", '"-Aero"'),
+    ("CONFIG_DEFAULT_HOSTNAME", '"aero"'),
+):
+    if source.get(name) != expected:
+        errors.append(f"{name}: source does not define AeroOS identity {expected}")
+    if generated.get(name) != expected:
+        errors.append(f"{name}: resolved identity mismatch: {generated.get(name) or 'unset'}")
+
 for name, expected in source.items():
     actual = generated.get(name)
     if expected in ("y", "m") and actual != expected:
@@ -58,10 +74,10 @@ for name, expected in source.items():
         errors.append(f"{name}: explicitly disabled in source but generated {actual}")
 
 if errors:
-    print("KiT defconfig round-trip validation failed:", file=sys.stderr)
+    print("Aero Kernel defconfig round-trip validation failed:", file=sys.stderr)
     for error in errors:
         print(f"  {error}", file=sys.stderr)
     raise SystemExit(1)
 
-print(f"KiT defconfig round-trip validation passed ({len(source)} explicit options checked).")
+print(f"Aero Kernel defconfig round-trip validation passed ({len(source)} explicit options checked).")
 PY

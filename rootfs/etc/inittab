@@ -1,6 +1,3 @@
-::sysinit:/bin/mount -t devtmpfs devtmpfs /dev
-::sysinit:/bin/mount -t proc proc /proc
-::sysinit:/bin/mount -t sysfs sysfs /sys
 ::sysinit:/bin/hostname -F /etc/hostname
 ::sysinit:/etc/boot-banner
 ::ctrlaltdel:/bin/reboot

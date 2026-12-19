@@ -48,6 +48,21 @@ elif action == "savedefconfig":
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_aero_defconfig_path_and_kernel_identity(self):
+        defconfig = ROOT / "kernel/config/aero_defconfig"
+        configuration = defconfig.read_text(encoding="utf-8")
+
+        self.assertIn('CONFIG_LOCALVERSION="-Aero"\n', configuration)
+        self.assertIn('CONFIG_DEFAULT_HOSTNAME="aero"\n', configuration)
+        self.assertIn(
+            'DEFCONFIG="$PROJECT_DIR/kernel/config/aero_defconfig"',
+            VALIDATOR.read_text(encoding="utf-8"),
+        )
+        validator = VALIDATOR.read_text(encoding="utf-8")
+        self.assertIn('("CONFIG_LOCALVERSION", \'"-Aero"\')', validator)
+        self.assertIn('("CONFIG_DEFAULT_HOSTNAME", \'"aero"\')', validator)
+        self.assertFalse((ROOT / "kernel/config/kit_defconfig").exists())
+
     def run_validator(self, *, fail_action=None):
         environment = dict(os.environ)
         environment["PATH"] = f"{self.fake_bin}:{environment.get('PATH', '')}"
@@ -55,7 +70,7 @@ elif action == "savedefconfig":
         if fail_action:
             environment["MAKE_FAIL"] = fail_action
         return subprocess.run(
-            ["bash", str(VALIDATOR), str(self.kernel)],
+            ["/bin/bash", str(VALIDATOR), str(self.kernel)],
             capture_output=True,
             text=True,
             check=False,
@@ -74,6 +89,25 @@ elif action == "savedefconfig":
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.kernel / ".config").read_bytes(), self.existing_config)
         self.assertFalse((self.kernel / "defconfig").exists())
+        self.assertEqual(list(self.tmp_root.iterdir()), [])
+
+    def test_missing_required_tool_fails_before_temporary_output(self):
+        environment = dict(os.environ)
+        environment["PATH"] = str(self.base / "empty-bin")
+        empty_bin = self.base / "empty-bin"
+        empty_bin.mkdir()
+        environment["TMPDIR"] = str(self.tmp_root)
+
+        result = subprocess.run(
+            ["/bin/bash", str(VALIDATOR), str(self.kernel)],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required tool not found", result.stderr)
         self.assertEqual(list(self.tmp_root.iterdir()), [])
 
 

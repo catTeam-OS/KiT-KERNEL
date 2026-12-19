@@ -1,7 +1,10 @@
 #!/bin/sh
-clear
-echo "Welcome to KiT Linux!"
-echo "Kernel: $(uname -r)"
-echo
-echo "Your own little Linux environment."
-echo
+
+if [ -t 1 ]; then
+    clear
+    printf '\033[36mAeroOS\033[0m\n'
+else
+    echo "AeroOS"
+fi
+echo "Aero Kernel $(uname -r)"
+echo "Breeze"

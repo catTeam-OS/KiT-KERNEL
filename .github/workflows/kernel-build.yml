@@ -1,4 +1,4 @@
-name: KiT Kernel Build
+name: AeroOS Kernel Build
 
 on:
   push:
@@ -10,17 +10,21 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 jobs:
-  build:
-    name: Build x86_64 Kernel
+  aero-kernel-build:
+    name: Build Aero Kernel for AeroOS
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BUSYBOX_VERSION: 1.37.0
-      BUSYBOX_SHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+      AERO_BUSYBOX_VERSION: 1.37.0
+      AERO_BUSYBOX_SHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
 
     steps:
-      - name: Checkout KiT
+      - name: Checkout AeroOS source
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -63,40 +67,40 @@ jobs:
             xdotool \
             xorriso
 
-      - name: Validate KiT defconfig round trip
+      - name: Validate Aero Kernel defconfig round trip
         run: |
           scripts/validate-kernel-config.sh
 
-      - name: Run KiT Python regression tests
+      - name: Run AeroOS Python regression tests
         run: |
           python3 -m unittest discover -s tests -v
 
-      - name: Load KiT configuration
+      - name: Load Aero Kernel configuration
         run: |
-          cp kernel/config/kit_defconfig kernel/source/linux/.config
+          cp kernel/config/aero_defconfig kernel/source/linux/.config
 
-      - name: Set deterministic kernel build identity
+      - name: Set deterministic Aero Kernel build identity
         run: |
           SOURCE_DATE_EPOCH="$(git -C kernel/source/linux show -s --format=%ct HEAD)"
           KBUILD_BUILD_TIMESTAMP="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%a %b %d %T UTC %Y')"
           {
             echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
             echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP"
-            echo "KBUILD_BUILD_USER=kit"
+            echo "KBUILD_BUILD_USER=aero"
             echo "KBUILD_BUILD_HOST=github-actions"
           } >> "$GITHUB_ENV"
 
-      - name: Resolve kernel configuration
+      - name: Resolve Aero Kernel configuration
         run: |
           make -C kernel/source/linux olddefconfig
 
-      - name: Build kernel and modules
+      - name: Build Aero Kernel and modules
         run: |
           make -C kernel/source/linux -j"$(nproc)" bzImage modules
 
-      - name: Install modules into staging directory
+      - name: Stage Aero Kernel modules
         run: |
-          MODULE_STAGING="$RUNNER_TEMP/kit-staging"
+          MODULE_STAGING="$RUNNER_TEMP/aero-staging"
           if [[ -e "$MODULE_STAGING" ]]; then
             echo "ERROR: refusing to reuse module staging directory: $MODULE_STAGING" >&2
             exit 1
@@ -106,7 +110,18 @@ jobs:
             INSTALL_MOD_PATH="$MODULE_STAGING" \
             modules_install
           KERNEL_RELEASE="$(make -s -C kernel/source/linux kernelrelease)"
+          case "$KERNEL_RELEASE" in
+            *-Aero*) ;;
+            *)
+              echo "ERROR: kernel release does not contain the Aero suffix: $KERNEL_RELEASE" >&2
+              exit 1
+              ;;
+          esac
           MODULE_RELEASE_DIR="$MODULE_STAGING/lib/modules/$KERNEL_RELEASE"
+          test -d "$MODULE_RELEASE_DIR" || {
+            echo "ERROR: module staging directory does not match kernel release: $MODULE_RELEASE_DIR" >&2
+            exit 1
+          }
           for link in "$MODULE_RELEASE_DIR/build" "$MODULE_RELEASE_DIR/source"; do
             if [[ -L "$link" ]]; then
               rm -- "$link"
@@ -116,14 +131,14 @@ jobs:
             fi
           done
 
-      - name: Validate staged modules
+      - name: Validate Aero Kernel modules
         run: |
           scripts/validate-modules.sh \
             kernel/source/linux \
-            "$RUNNER_TEMP/kit-staging" \
-            "$RUNNER_TEMP/kit-module-validation"
+            "$RUNNER_TEMP/aero-staging" \
+            "$RUNNER_TEMP/aero-module-validation"
 
-      - name: Build static BusyBox for initramfs
+      - name: Build static BusyBox for AeroOS initramfs
         run: |
           for lib in libm.a libresolv.a; do
             path="$(gcc -print-file-name="$lib")"
@@ -134,9 +149,9 @@ jobs:
           done
           mkdir -p "$RUNNER_TEMP/busybox"
           curl --fail --location --silent --show-error \
-            "https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2" \
+            "https://busybox.net/downloads/busybox-${AERO_BUSYBOX_VERSION}.tar.bz2" \
             --output "$RUNNER_TEMP/busybox.tar.bz2"
-          echo "${BUSYBOX_SHA256}  $RUNNER_TEMP/busybox.tar.bz2" \
+          echo "${AERO_BUSYBOX_SHA256}  $RUNNER_TEMP/busybox.tar.bz2" \
             | sha256sum --check
           tar -xjf "$RUNNER_TEMP/busybox.tar.bz2" \
             --strip-components=1 -C "$RUNNER_TEMP/busybox"
@@ -144,13 +159,13 @@ jobs:
             < busybox/patches/0001-tls-use-bounded-key-block-and-safe-wget-timeout.patch
           scripts/configure-busybox.sh \
             "$RUNNER_TEMP/busybox" \
-            "configs/busybox-${BUSYBOX_VERSION}.config"
-          KIT_BUSYBOX_SOURCE_DIR="$RUNNER_TEMP/busybox" \
+            "configs/busybox-${AERO_BUSYBOX_VERSION}.config"
+          AERO_BUSYBOX_SOURCE_DIR="$RUNNER_TEMP/busybox" \
             python3 -m unittest discover \
               -s tests -p 'test_busybox_build.py' -v
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
             --exclude=.git -cf - -C "$RUNNER_TEMP/busybox" . \
-            | gzip -n > "$RUNNER_TEMP/busybox-patched-source.tar.gz"
+            | gzip -n > "$RUNNER_TEMP/aero-busybox-patched-source.tar.gz"
           make -C "$RUNNER_TEMP/busybox" -j"$(nproc)"
           test -x "$RUNNER_TEMP/busybox/busybox"
           command -v readelf >/dev/null
@@ -160,24 +175,34 @@ jobs:
             exit 1
           fi
 
-      - name: Build initramfs
+      - name: Build AeroOS initramfs
         run: |
-          KIT_CONSOLE_MODE=development \
-            BUSYBOX="$RUNNER_TEMP/busybox/busybox" \
+          AERO_CONSOLE_MODE=development \
+            AERO_BUSYBOX="$RUNNER_TEMP/busybox/busybox" \
             bash build-rootfs.sh
-          test -s build/initramfs-KiT.img
+          test -s build/initramfs-aero.img
 
-      - name: Run headless OVMF/GRUB/QEMU boot test
+      - name: Test AeroOS UEFI boot in headless QEMU
         env:
-          QEMU_TEST_WORK_DIR: ${{ runner.temp }}/qemu-boot
+          AERO_QEMU_TEST_WORK_DIR: ${{ runner.temp }}/qemu-boot
         run: |
           KERNEL_RELEASE="$(make -s -C kernel/source/linux kernelrelease)"
           scripts/test-qemu-boot.sh \
             kernel/source/linux/arch/x86/boot/bzImage \
-            build/initramfs-KiT.img \
+            build/initramfs-aero.img \
             "$KERNEL_RELEASE"
 
-      - name: Run fullscreen UEFI/GRUB/tty0 keyboard test
+      - name: Test AeroOS BIOS boot in headless QEMU
+        env:
+          AERO_QEMU_TEST_WORK_DIR: ${{ runner.temp }}/qemu-bios
+        run: |
+          KERNEL_RELEASE="$(make -s -C kernel/source/linux kernelrelease)"
+          scripts/test-qemu-bios.sh \
+            kernel/source/linux/arch/x86/boot/bzImage \
+            build/initramfs-aero.img \
+            "$KERNEL_RELEASE"
+
+      - name: Test AeroOS fullscreen UEFI console in QEMU
         run: |
           KERNEL_RELEASE="$(make -s -C kernel/source/linux kernelrelease)"
           xvfb-run --auto-servernum \
@@ -185,43 +210,44 @@ jobs:
             bash -c 'openbox --sm-disable & exec "$@"' bash \
             scripts/test-qemu-gui.sh \
             kernel/source/linux/arch/x86/boot/bzImage \
-            build/initramfs-KiT.img \
+            build/initramfs-aero.img \
             "$KERNEL_RELEASE" \
             "$RUNNER_TEMP/qemu-gui-test"
 
-      - name: Collect kernel artifacts
+      - name: Package Aero Kernel artifacts
         run: |
           KERNEL_DIR="kernel/source/linux"
           KERNEL_RELEASE="$(make -s -C "$KERNEL_DIR" kernelrelease)"
-          ARTIFACT_DIR="$RUNNER_TEMP/kit-artifacts"
+          ARTIFACT_DIR="$RUNNER_TEMP/aero-artifacts"
 
           mkdir -p "$ARTIFACT_DIR/boot"
           mkdir -p "$ARTIFACT_DIR/validation"
 
           cp "$KERNEL_DIR/arch/x86/boot/bzImage" \
-            "$ARTIFACT_DIR/boot/vmlinuz-$KERNEL_RELEASE"
+            "$ARTIFACT_DIR/boot/aero-vmlinuz-$KERNEL_RELEASE"
 
           cp "$KERNEL_DIR/System.map" "$ARTIFACT_DIR/boot/"
           cp "$KERNEL_DIR/.config" "$ARTIFACT_DIR/boot/"
-          cp "$KERNEL_DIR/defconfig" \
-            "$ARTIFACT_DIR/boot/defconfig.generated"
-          cp build/initramfs-KiT.img \
-            "$ARTIFACT_DIR/boot/initramfs-KiT.img"
-
-          cp -a "$RUNNER_TEMP/kit-staging/lib/modules" \
+          cp kernel/config/aero_defconfig \
+            "$ARTIFACT_DIR/boot/aero_defconfig"
+          cp build/initramfs-aero.img \
+            "$ARTIFACT_DIR/boot/initramfs-aero.img"
+          cp -a "$RUNNER_TEMP/aero-staging/lib/modules" \
             "$ARTIFACT_DIR/"
 
           printf '%s\n' "$KERNEL_RELEASE" \
-            > "$ARTIFACT_DIR/boot/kernel-release.txt"
+            > "$ARTIFACT_DIR/boot/aero-kernel-release.txt"
 
-          cp -a "$RUNNER_TEMP/kit-module-validation/." \
+          cp -a "$RUNNER_TEMP/aero-module-validation/." \
             "$ARTIFACT_DIR/validation/"
           cp "$RUNNER_TEMP/qemu-boot/serial.log" \
             "$ARTIFACT_DIR/validation/qemu-serial.log"
+          cp "$RUNNER_TEMP/qemu-bios/serial.log" \
+            "$ARTIFACT_DIR/validation/qemu-bios-serial.log"
           cp "$RUNNER_TEMP/qemu-gui-test/gui-serial.log" \
             "$ARTIFACT_DIR/validation/qemu-gui-serial.log"
-          cp "$RUNNER_TEMP/qemu-gui-test/kit-uefi-gui.img" \
-            "$ARTIFACT_DIR/validation/kit-uefi-gui.img"
+          cp "$RUNNER_TEMP/qemu-gui-test/aero-uefi-gui.img" \
+            "$ARTIFACT_DIR/validation/aero-uefi-gui.img"
           cp "$RUNNER_TEMP/qemu-gui-test/EFI/BOOT/BOOTX64.EFI" \
             "$ARTIFACT_DIR/validation/BOOTX64.EFI"
           cp "$RUNNER_TEMP/qemu-gui-test/grub.cfg" \
@@ -234,64 +260,75 @@ jobs:
             python3 ovmf qemu-utils qemu-system-gui qemu-system-x86 xvfb xdotool xorriso
           )
           dpkg-query -W -f='${binary:Package}=${Version}\n' "${BUILD_PACKAGES[@]}" \
-            | LC_ALL=C sort > "$ARTIFACT_DIR/build-dependencies.txt"
+            | LC_ALL=C sort > "$ARTIFACT_DIR/aero-build-dependencies.txt"
 
           python3 scripts/generate_compliance_bundle.py \
             --project-root "$GITHUB_WORKSPACE" \
             --output-dir "$ARTIFACT_DIR/compliance" \
             --profile kernel \
             --kernel-source "$KERNEL_DIR" \
-            --busybox-source-archive "$RUNNER_TEMP/busybox-patched-source.tar.gz" \
+            --busybox-source-archive "$RUNNER_TEMP/aero-busybox-patched-source.tar.gz" \
             --busybox-upstream-archive "$RUNNER_TEMP/busybox.tar.bz2" \
-            --busybox-version "$BUSYBOX_VERSION" \
-            --busybox-upstream-sha256 "$BUSYBOX_SHA256" \
+            --busybox-version "$AERO_BUSYBOX_VERSION" \
+            --busybox-upstream-sha256 "$AERO_BUSYBOX_SHA256" \
             --grub-package grub-common \
             --grub-package grub-efi-amd64-bin \
             --grub-package grub-pc-bin
 
-          scripts/record-build-info.sh \
+          scripts/record-aero-build-info.sh \
             "$KERNEL_DIR" "$ARTIFACT_DIR"
 
           python3 scripts/artifact_packaging.py archive \
-            "$ARTIFACT_DIR" "$RUNNER_TEMP/kit-kernel-x86_64.tar.gz"
+            "$ARTIFACT_DIR" "$RUNNER_TEMP/aero-kernel-x86_64.tar.gz"
 
-      - name: Run artifact-backed QEMU runtime suite
+      - name: Run Aero Kernel QEMU runtime suite
         timeout-minutes: 10
         env:
-          KIT_QEMU_RUNTIME_ROOT: ${{ runner.temp }}/qemu-runtime-suite
+          AERO_QEMU_RUNTIME_ROOT: ${{ runner.temp }}/aero-qemu-runtime-suite
         run: |
           python3 scripts/test-qemu-runtime.py \
-            "$RUNNER_TEMP/kit-kernel-x86_64.tar.gz"
+            "$RUNNER_TEMP/aero-kernel-x86_64.tar.gz"
 
-      - name: Upload build artifacts
-        # actions/upload-artifact v4.6.2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: kit-kernel-x86_64
-          path: ${{ runner.temp }}/kit-kernel-x86_64.tar.gz
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload QEMU runtime diagnostics
+      - name: Upload AeroOS BIOS boot diagnostics
         if: always()
-        # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kit-qemu-runtime-test
-          path: ${{ runner.temp }}/qemu-runtime-suite
+          name: aero-bios-test-diagnostics
+          path: |
+            ${{ runner.temp }}/qemu-bios/serial.log
+            ${{ runner.temp }}/qemu-bios/boot.log
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Upload UEFI GUI test diagnostics
+      - name: Upload Aero Kernel artifacts
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aero-kernel-x86_64
+          path: ${{ runner.temp }}/aero-kernel-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload AeroOS QEMU runtime diagnostics
         if: always()
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kit-uefi-gui-test-diagnostics
+          name: aero-qemu-runtime-test
+          path: ${{ runner.temp }}/aero-qemu-runtime-suite
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload AeroOS UEFI GUI diagnostics
+        if: always()
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aero-uefi-gui-test-diagnostics
           path: |
             ${{ runner.temp }}/qemu-gui-test/gui-serial.log
             ${{ runner.temp }}/qemu-gui-test/grub.cfg
             ${{ runner.temp }}/qemu-gui-test/EFI/BOOT/BOOTX64.EFI
-            ${{ runner.temp }}/qemu-gui-test/kit-uefi-gui.img
+            ${{ runner.temp }}/qemu-gui-test/aero-uefi-gui.img
           if-no-files-found: warn
           retention-days: 14

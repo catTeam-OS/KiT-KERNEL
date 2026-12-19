@@ -1,4 +1,4 @@
-name: Distribution compliance checks
+name: AeroOS distribution compliance checks
 
 on:
   pull_request:
@@ -14,16 +14,20 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 jobs:
-  unit:
-    name: Test compliance inventory and rootfs staging
+  aero-compliance-tests:
+    name: Test AeroOS compliance inventory and rootfs staging
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout KiT
+      - name: Checkout AeroOS source
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Validate distribution rootfs inputs
+      - name: Validate AeroOS distribution rootfs inputs
         run: python3 -B scripts/stage_rootfs.py --check-source rootfs
 
       - name: Run focused unit tests

@@ -1,4 +1,6 @@
-# KiT kernel security policy
+# Aero Kernel Security Policy
+
+Breeze AeroOS security policy for the Aero Kernel.
 
 This document records the current policy choices for Linux kernel security features.
 It does not enable features that require operational key or boot-chain decisions.
@@ -44,7 +46,7 @@ Approvals required:
 
 ### IMA and trusted keys
 
-Trusted-key support and IMA are not enabled. KiT has no TPM enrollment or measured
+Trusted-key support and IMA are not enabled. AeroOS has no TPM enrollment or measured
 boot policy, so enabling them now would create a nonfunctional or boot-breaking security
 configuration.
 
@@ -71,12 +73,12 @@ control policy before enabling enforcement through kernel or initramfs configura
 The rootfs source contains no unconditional console login. `build-rootfs.sh` configures
 the staged initramfs explicitly:
 
-- `KIT_CONSOLE_MODE=development` starts a direct root shell on `tty0`. This is the
+- `AERO_CONSOLE_MODE=development` starts a direct root shell on `tty0`. This is the
   default for local development and QEMU CI. The locked root password does not protect
   this shell.
-- `KIT_CONSOLE_MODE=release` starts BusyBox `login` and requires
+- `AERO_CONSOLE_MODE=release` starts BusyBox `login` and requires
   a supported SHA-256 (`$5$`) or SHA-512 (`$6$`) crypt hash in
-  `KIT_ROOT_PASSWORD_HASH` to populate the staged root shadow entry. Release mode
+  `AERO_ROOT_PASSWORD_HASH` to populate the staged root shadow entry. Release mode
   fails the initramfs build if the hash is absent or malformed; no password hash is
   committed to the repository.
 
@@ -85,7 +87,7 @@ Recovery and credential rotation for release images remain release-owner decisio
 
 ## BusyBox HTTPS
 
-BusyBox's internal TLS client does not validate certificate chains or hostnames. KiT
+BusyBox's internal TLS client does not validate certificate chains or hostnames. AeroOS
 disables `CONFIG_TLS` and BusyBox wget HTTPS support so HTTPS requests fail before
 network access; this is a deliberate fail-closed limitation, not certificate
 validation. No CA trust store is shipped because its provenance has not been
