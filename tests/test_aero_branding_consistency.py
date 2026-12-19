@@ -73,7 +73,11 @@ class AeroBrandingConsistencyTests(unittest.TestCase):
         for path in scan_paths:
             paths = [path] if path.is_file() else list(path.rglob("*"))
             for candidate in paths:
-                if not candidate.is_file():
+                if (
+                    not candidate.is_file()
+                    or candidate.suffix == ".pyc"
+                    or "__pycache__" in candidate.parts
+                ):
                     continue
                 content = candidate.read_text(encoding="utf-8", errors="replace")
                 with self.subTest(path=candidate):
